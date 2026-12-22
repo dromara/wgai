@@ -81,7 +81,16 @@ public class NavigationService {
      */
     public void sendInitialPose(double x, double y, double theta, double xyStd, double yawStd) {
         if (!advertised) advertiseTopics();
+        JsonObject msg = initialPoseMessage(x, y, theta, xyStd, yawStd);
+        ros2Bridge.publish("/initialpose", "geometry_msgs/msg/PoseWithCovarianceStamped", msg);
+        log.info("初始位姿已提交给 rosbridge: x={}, y={}, theta={}°", x, y, Math.toDegrees(theta));
+    }
 
+    public void sendInitialPoseChecked(double x, double y, double theta, double xyStd, double yawStd) throws java.io.IOException {
+        ros2Bridge.publishInitialPoseChecked(initialPoseMessage(x, y, theta, xyStd, yawStd));
+    }
+
+    private JsonObject initialPoseMessage(double x, double y, double theta, double xyStd, double yawStd) {
         JsonObject msg = new JsonObject();
         msg.add("header", buildHeader("map"));
 
@@ -90,10 +99,7 @@ public class NavigationService {
         poseWithCov.add("covariance", buildCovariance(xyStd, yawStd));
         msg.add("pose", poseWithCov);
 
-        ros2Bridge.publish("/initialpose",
-                "geometry_msgs/msg/PoseWithCovarianceStamped", msg);
-        log.info("✅ 初始位姿已发送: x={}, y={}, theta={} 消息内容={}°",
-                x, y, Math.toDegrees(theta),msg);
+        return msg;
     }
 
     // ===================== 发送导航目标 =====================
@@ -107,8 +113,8 @@ public class NavigationService {
     public void sendNavigationGoal(Double x, Double y, Double theta) {
         if (!advertised) advertiseTopics();
 
-        // 前端给的是**雷达(body 原点)**该停的位置，而 Nav2 的 robot_base_frame 是 base_link(转向中心，
-        // 在雷达后方约 2.8m，见 MapController.writeNav2Params)。不换算的话车会多往前冲一截车身。
+        // 机动服务内部统一传雷达(body 原点)停车位置，而 Nav2 的 robot_base_frame 是 base_link(底盘中心，
+        // 在雷达后方 2.45m、左侧 0.15m，见 MapController.writeNav2Params)。不换算的话车会多往前冲一截车身。
         double cx = obstacleGuardService.getSteerCenterX();
         double cy = obstacleGuardService.getSteerCenterY();
         double gx = x + Math.cos(theta) * cx - Math.sin(theta) * cy;

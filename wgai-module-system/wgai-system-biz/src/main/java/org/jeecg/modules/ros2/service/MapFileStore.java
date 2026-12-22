@@ -22,7 +22,8 @@ public final class MapFileStore {
                 throw new IllegalStateException("不能删除启动地图，请先切换到其他地图");
         }
         List<Path> targets = new ArrayList<>();
-        for (String suffix : new String[]{".yaml", ".pgm", ".png", "_last_pose.json", ".pgm.orig", "_erase.json"}) {
+        for (String suffix : new String[]{".yaml", ".pgm", ".png", "_last_pose.json", ".pgm.orig", "_erase.json",
+                "_demo_route.json", ParkingRouteStore.SUFFIX, ParkingRouteStore.CUSTOM_SUFFIX}) {
             Path target = root.resolve(name + suffix).normalize();
             if (!root.equals(target.getParent())) throw new IllegalArgumentException("地图路径超出目录");
             if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS))

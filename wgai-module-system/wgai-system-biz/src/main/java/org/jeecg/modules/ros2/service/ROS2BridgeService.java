@@ -17,6 +17,7 @@ import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import java.net.URI;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -56,13 +57,106 @@ public class ROS2BridgeService {
     @org.springframework.beans.factory.annotation.Value("${ros.pointcloud.preview-full-resolution:false}")
     private boolean fullResolutionPreview;
 
-    private WebSocketSession session;
+    private volatile WebSocketSession session;
     private final Gson gson = new Gson();
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
 
     /** 等待 service_response 的请求，按 rosbridge id 配对 */
     private final Map<String, CompletableFuture<JsonObject>> pendingServiceCalls = new ConcurrentHashMap<>();
     private final AtomicLong serviceCallSeq = new AtomicLong();
+    private volatile ParkingPathAction parkingPathAction;
+    @org.springframework.beans.factory.annotation.Value("${plc.maneuver.plan-timeout-ms:22000}")
+    private long previewTimeoutMs = 22000;
+    private final Nav2PreviewPlanner previewPlanner = new Nav2PreviewPlanner();
+    private final java.util.concurrent.atomic.AtomicBoolean previewBusy = new java.util.concurrent.atomic.AtomicBoolean();
+
+    boolean planningPreview() { return previewBusy.get(); }
+
+    void reservePreview() throws IOException {
+        ROS2WebSocketHandler handler = activeHandler;
+        if (!isConnected() || !isNavMode()) throw new IOException("请先连接 ROS 并启动 Nav2 导航栈");
+        if (hasOutstandingParkingPath() || (handler != null && handler.hasActiveNavigation())
+                || !previewBusy.compareAndSet(false, true)) throw new IOException("导航或规划正在进行，请稍后再预览");
+    }
+
+    void releasePreview() { previewBusy.set(false); }
+
+    double[][] previewReturn(double[] entry) throws IOException {
+        WebSocketSession client = session;
+        if (!planningPreview() || client == null || !client.isOpen()) throw new IOException("预览连接不可用");
+        double[] current = getEstimatedMapPose();
+        if (!isAmclAlive(60000) || current == null || !NavigationGeometry.finitePose(current)) {
+            throw new IOException("当前定位或配对里程计不可用，请确认定位后再试算");
+        }
+        return previewBetween(current, entry, "导航路线");
+    }
+
+    double[][] previewBetween(double[] start, double[] goal, String label) throws IOException {
+        WebSocketSession client = session;
+        if (!planningPreview() || client == null || !client.isOpen()) throw new IOException("路线试算连接不可用");
+        double[][] path = previewPlanner.compute(client, start, goal, label, previewTimeoutMs);
+        requirePreviewSession(client);
+        return path;
+    }
+
+    List<ParkingPreview.Leg> previewRoundTrip(ParkingRouteStore.Route route, double[] destination) throws IOException {
+        WebSocketSession client = session;
+        if (!planningPreview() || client == null || !client.isOpen()) throw new IOException("预览连接不可用");
+        double[][] out = previewPlanner.compute(client, route.entry(), destination, "去程", previewTimeoutMs);
+        requirePreviewSession(client);
+        double[][] back = previewPlanner.compute(client, destination, route.entry(), "返程", previewTimeoutMs);
+        requirePreviewSession(client);
+        return ParkingPreview.combine(route, "Nav2 全局规划", out, back);
+    }
+
+    private void requirePreviewSession(WebSocketSession client) throws IOException {
+        if (client != session || !client.isOpen() || !isNavMode() ||
+                (activeHandler != null && activeHandler.hasActiveNavigation())) {
+            throw new IOException("规划期间 ROS 连接或导航状态变化，请重新预览");
+        }
+    }
+
+    private static final class ParkingPathAction {
+        final String id = "parking_path_" + java.util.UUID.randomUUID();
+        final CompletableFuture<Integer> result = new CompletableFuture<>();
+    }
+
+    public synchronized CompletableFuture<Integer> followParkingPath(JsonObject args) throws IOException {
+        if (!isConnected() || parkingPathAction != null) throw new IOException("轨迹控制器未连接或上段未结束");
+        ParkingPathAction action = new ParkingPathAction();
+        parkingPathAction = action;
+        JsonObject message = new JsonObject();
+        message.addProperty("op", "send_action_goal");
+        message.addProperty("id", action.id);
+        message.addProperty("action", "/follow_path");
+        message.addProperty("action_type", "nav2_msgs/action/FollowPath");
+        message.add("args", args);
+        session.sendMessage(new TextMessage(message.toString()));
+        return action.result;
+    }
+
+    public boolean hasOutstandingParkingPath() {
+        return parkingPathAction != null;
+    }
+
+    public void cancelParkingPath() {
+        ParkingPathAction action = parkingPathAction;
+        if (action == null) return;
+        JsonObject message = new JsonObject();
+        message.addProperty("op", "cancel_action_goal");
+        message.addProperty("id", action.id);
+        message.addProperty("action", "/follow_path");
+        send(message.toString());
+    }
+
+    private synchronized void onParkingPathResult(JsonObject message) {
+        ParkingPathAction action = parkingPathAction;
+        if (action == null || !message.has("id") || !action.id.equals(message.get("id").getAsString())
+                || !message.has("action") || !"/follow_path".equals(message.get("action").getAsString())) return;
+        int status = message.has("status") ? message.get("status").getAsInt() : 0;
+        parkingPathAction = null;
+        action.result.complete(status == 4 && message.has("result") && message.get("result").getAsBoolean() ? 4 : status == 5 ? 5 : 6);
+    }
     private ROS2WebSocketHandler webSocketHandler;
     // ===================== /amcl_pose 订阅缓存 =====================
     /** 最新 AMCL 位姿: [x, y, theta]，null 表示尚未收到 */
@@ -131,6 +225,16 @@ public class ROS2BridgeService {
 
     /** connect() 每次重连都 new 一个 handler，这里始终指向最新那个(odom 位姿缓存在它身上) */
     private volatile ROS2WebSocketHandler activeHandler;
+    private volatile java.util.function.BiPredicate<Double, Double> velocityIntercept = (v, w) -> false;
+
+    void setVelocityIntercept(java.util.function.BiPredicate<Double, Double> intercept) {
+        velocityIntercept = intercept;
+    }
+
+    public NavigationGeometry.TrackingPath getTrackingPath() {
+        ROS2WebSocketHandler handler = activeHandler;
+        return handler == null ? null : handler.getTrackingPath();
+    }
 
     private final List<java.util.function.BiConsumer<Integer, Long>> navTerminalListeners =
             new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -141,6 +245,8 @@ public class ROS2BridgeService {
     }
 
     private final List<Runnable> planListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private volatile java.util.function.Consumer<String> navigationWarning;
+    void setNavigationWarning(java.util.function.Consumer<String> listener) { navigationWarning = listener; }
 
     /** 订阅"收到一条 /plan" */
     public void addPlanListener(Runnable l) {
@@ -227,6 +333,55 @@ public class ROS2BridgeService {
 
     /** 最近一次 /amcl_pose 的 ROS 时间戳对应的里程计位姿 [x,y,theta]，null = 当时没有新鲜里程计 */
     private volatile double[] amclOdomRef = null;
+    private double[] displayedMapPose;
+    private long displayedAmclTimeMs;
+    private long displayedOdomStampNs;
+    private long minimumDisplayAnchor;
+
+    public synchronized void resetNavigationDisplayPose() {
+        displayedMapPose = null;
+        displayedAmclTimeMs = 0;
+        displayedOdomStampNs = 0;
+        minimumDisplayAnchor = lastAmclSequence + 1;
+    }
+
+    /** Read-only display stream, independent of navigation and localization-stop decisions. */
+    public synchronized Map<String, Object> getNavigationDisplayPose() {
+        AmclSample anchor = getAmclSample();
+        if (anchor.pose == null || anchor.sequence < minimumDisplayAnchor) return null;
+        OdomPoseHistory.Sample odometry = getLatestDisplayOdometry();
+        long now = System.currentTimeMillis();
+        double[] predicted = null;
+        if (anchor.rosStampNs > 0 && odometry != null && odometry.stamp >= anchor.rosStampNs
+                && odometry.stamp >= displayedOdomStampNs && now >= odometry.receivedAtMs
+                && now - odometry.receivedAtMs <= 1000) {
+            predicted = NavigationGeometry.predict(anchor.pose, anchor.odomReference, odometry.copyPose());
+        }
+        if (predicted != null) {
+            displayedMapPose = predicted;
+            displayedAmclTimeMs = anchor.receivedAtMs;
+            displayedOdomStampNs = odometry.stamp;
+        } else if (displayedMapPose == null) {
+            // An initial historical pose is useful on page load. Once tracking has begun,
+            // never replace the displayed position with a delayed, unpaired AMCL observation.
+            displayedMapPose = anchor.pose.clone();
+            displayedAmclTimeMs = anchor.receivedAtMs;
+        }
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("x", displayedMapPose[0]);
+        result.put("y", displayedMapPose[1]);
+        result.put("theta", displayedMapPose[2]);
+        result.put("frame", "map");
+        result.put("source", predicted == null ? "地图位姿待同步" : "AMCL + FAST-LIO");
+        result.put("receivedAtMs", displayedAmclTimeMs);
+        result.put("ageMs", Math.max(0, now - displayedAmclTimeMs));
+        return result;
+    }
+
+    protected OdomPoseHistory.Sample getLatestDisplayOdometry() {
+        ROS2WebSocketHandler handler = activeHandler;
+        return handler == null ? null : handler.getLatestStampedOdometry();
+    }
 
     /**
      * 当前车在 map 系的估计位姿 = 最近一次 AMCL 位姿 ⊕ 此后 fast_lio 里程计的相对位移。
@@ -275,7 +430,12 @@ public class ROS2BridgeService {
      * 由 ROS2WebSocketHandler 在每次收到 /amcl_pose 消息时回调，更新本地缓存。
      * msg 是 rosbridge publish 帧里的 "msg" 字段（geometry_msgs/PoseWithCovarianceStamped）。
      */
+    @Autowired
+    private LocalizationTrace localizationTrace;
+
     public synchronized boolean updateAmclPose(JsonObject msg) {
+        long receivedNs = System.nanoTime();
+        long receivedMs = System.currentTimeMillis();
         try {
             JsonObject poseWithCov = msg.getAsJsonObject("pose");
             JsonObject pose        = poseWithCov.getAsJsonObject("pose");
@@ -293,11 +453,20 @@ public class ROS2BridgeService {
                 return false;
             }
             long stampNs = 0;
+            String frame = null;
             if (msg.has("header") && msg.getAsJsonObject("header").has("stamp")) {
-                JsonObject stamp = msg.getAsJsonObject("header").getAsJsonObject("stamp");
+                JsonObject header = msg.getAsJsonObject("header");
+                JsonObject stamp = header.getAsJsonObject("stamp");
                 stampNs = stamp.get("sec").getAsLong() * 1_000_000_000L + stamp.get("nanosec").getAsLong();
-                if (stampNs > 0 && stampNs <= lastAmclRosStampNs) return false;
+                if (header.has("frame_id") && header.get("frame_id").isJsonPrimitive()) {
+                    frame = header.get("frame_id").getAsString();
+                }
             }
+            boolean stale = stampNs > 0 && stampNs <= lastAmclRosStampNs;
+            if (localizationTrace != null) {
+                localizationTrace.pose("amcl", receivedNs, receivedMs, stampNs, frame, x, y, theta, !stale);
+            }
+            if (stale) return false;
             lastAmclRosStampNs = stampNs;
             lastAmclSequence++;
             lastAmclPose   = new double[]{x, y, theta};
@@ -338,11 +507,20 @@ public class ROS2BridgeService {
                     this::onServiceResponse,
                     this::updateAmclPose      // ← 新增：/amcl_pose 收到时更新本地缓存
             );
+            handler.setPlannerLog(previewPlanner::onPlannerLog);
+            handler.setNavigationWarning(line -> {
+                java.util.function.Consumer<String> listener = navigationWarning;
+                if (listener != null && !planningPreview()) listener.accept(line);
+            });
+            handler.setPreviewFilters(this::planningPreview, previewPlanner::isPreviewPlan);
             handler.setFullResolutionPreview(fullResolutionPreview);
             handler.setNavTerminalListener(this::fireNavTerminal);
             handler.setPlanListener(() -> planListeners.forEach(Runnable::run));
+            handler.setVelocityIntercept((v, w) -> activeHandler != handler || velocityIntercept.test(v, w));
+            handler.setLocalizationTrace(localizationTrace);
+            handler.setNavigationDisplayPose(this::getNavigationDisplayPose);
             handler.setNavMode(desiredNavMode);   // 重连后把位姿来源模式重新喂给新 handler
-            synchronized(this) { amclHistory.clear(); amclOdomRef=null; }
+            synchronized(this) { amclHistory.clear(); amclOdomRef=null; resetNavigationDisplayPose(); }
             activeHandler = handler;
             webSocketHandler = handler;
 
@@ -429,6 +607,7 @@ public class ROS2BridgeService {
         //    Nav2 把规划路径发布到 /plan，前端需要这个来画路径线
         //    注意：/path 是 fast_lio 轨迹，/plan 才是 Nav2 导航路径
         subscribe("/plan", "nav_msgs/Path", 500);
+        subscribe("/rosout", "rcl_interfaces/Log", 0);
 
         // ⑤ 速度监控（只读，用于前端显示当前速度，不用于控制）
         subscribe("/cmd_vel", "geometry_msgs/Twist", 200);
@@ -595,6 +774,21 @@ public class ROS2BridgeService {
         send(json.toString());
     }
 
+    /** Publish an initial pose on one connection and surface failures to the caller. */
+    void publishInitialPoseChecked(JsonObject pose) throws java.io.IOException {
+        WebSocketSession target = session;
+        if (target == null || !target.isOpen()) throw new java.io.IOException("ROS bridge 未连接");
+        JsonObject frame = new JsonObject();
+        frame.addProperty("topic", "/initialpose");
+        frame.addProperty("type", "geometry_msgs/PoseWithCovarianceStamped");
+        frame.addProperty("op", "advertise");
+        target.sendMessage(new TextMessage(frame.toString()));
+        if (target != session || !target.isOpen()) throw new java.io.IOException("ROS bridge 已断开或正在重连");
+        frame.addProperty("op", "publish");
+        frame.add("msg", pose);
+        target.sendMessage(new TextMessage(frame.toString()));
+    }
+
     /**
      * 通过 rosbridge 同步调用一个 ROS2 service。
      * 复用现有长连接，不再 spawn ros2 CLI 子进程，杜绝孤儿进程与 SHM 残留。
@@ -638,6 +832,10 @@ public class ROS2BridgeService {
     public void onServiceResponse(JsonObject msg) {
         try {
             if (msg == null || !msg.has("id")) return;
+            if (msg.has("op") && "action_result".equals(msg.get("op").getAsString())) {
+                if (!previewPlanner.accept(msg)) onParkingPathResult(msg);
+                return;
+            }
             String id = msg.get("id").getAsString();
             CompletableFuture<JsonObject> future = pendingServiceCalls.get(id);
             if (future == null) {                  // 多半是已超时被移除的迟到响应

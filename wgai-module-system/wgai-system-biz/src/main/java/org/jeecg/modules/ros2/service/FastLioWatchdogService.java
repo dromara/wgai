@@ -110,7 +110,7 @@ public class FastLioWatchdogService {
     private ROS2BridgeService ros2BridgeService;
 
     @Autowired
-    private RobotHardwareService robotHardwareService;
+    private ManeuverService maneuverService;
 
     @Autowired
     private MappingGridService mappingGridService;
@@ -137,6 +137,7 @@ public class FastLioWatchdogService {
     /** 掉线时栅格是不是开着的，用来在告警里告诉前端"建图已经中断" */
     private volatile boolean wasMapping  = false;
     private volatile String  lastReason  = "";
+    private volatile boolean stoppedForLoss;
     /** fast_lio 常驻内存 MB，-1 = 没读到 */
     private volatile long    rssMb       = -1;
     private volatile long    lastRssWarnMs = 0L;
@@ -202,7 +203,7 @@ public class FastLioWatchdogService {
         if (prev == STATE_DEAD) {
             // ⚠ 恢复 ≠ 可以继续跑。fast_lio 是新进程，camera_init 原点已经变了。
             push("fastlio_recovered", "fast_lio 已恢复，但坐标原点已改变",
-                    "必须重新设置初始位姿并解除急停后才能继续导航；"
+                    (stoppedForLoss ? "请重新设置初始位姿并解除急停后继续导航；" : "继续导航前请重新设置初始位姿；")
                             + (wasMapping ? "建图已中断，之前扫到的数据仍可保存，继续扫请点「开始建图」重新开始。" : ""));
         }
         if (first) log.info("[fast_lio看门狗] 首次收到 /Odometry，开始监控");
@@ -225,7 +226,7 @@ public class FastLioWatchdogService {
         if (state == STATE_DEAD) {
             if (now - lastAlarmMs >= alarmIntervalMs) {
                 lastAlarmMs = now;
-                push("fastlio_lost", "fast_lio 未运行", lastReason);
+                push("fastlio_lost", localizationLossTitle(), lastReason);
             }
             return;
         }
@@ -238,10 +239,11 @@ public class FastLioWatchdogService {
                 + "'Invalid frame ID \"camera_init\"'，建图也收不到点云。"
                 + "先在机器人上查: dmesg -T | grep -i 'killed process' / df -h /home");
 
-        // ① 停车。fail-safe 优先，PLC 通不通都先喊一嗓子，emergencyStop 内部自己兜异常。
+        // 独立的 PLC 点动不依赖里程计。定位控制中的运动或导航任务仍立即急停。
+        stoppedForLoss = false;
         try {
-            robotHardwareService.emergencyStop();
-            log.error("[fast_lio看门狗]   → 已触发急停并上锁，需人工解除");
+            stoppedForLoss = maneuverService.stopForLocalizationLoss();
+            if (stoppedForLoss) log.error("[fast_lio看门狗]   → 已触发急停并上锁，需人工解除");
         } catch (Exception e) {
             log.error("[fast_lio看门狗]   → 急停调用异常，请立即现场手动停车! {}", e.getMessage());
         }
@@ -255,7 +257,7 @@ public class FastLioWatchdogService {
         }
 
         // ③ 前端告警
-        push("fastlio_lost", "fast_lio 掉线，已紧急停车", lastReason);
+        push("fastlio_lost", localizationLossTitle(), lastReason);
 
         // ④ 自动重启整栈（默认关）
         if (!autoRestart) {
@@ -318,6 +320,10 @@ public class FastLioWatchdogService {
 
     private volatile long lastRssProbeMs = 0L;
 
+    private String localizationLossTitle() {
+        return stoppedForLoss ? "定位服务掉线，已紧急停车" : "定位服务未运行";
+    }
+
     private void push(String type, String title, String detail) {
         try {
             Map<String, Object> d = new LinkedHashMap<>();
@@ -325,6 +331,7 @@ public class FastLioWatchdogService {
             d.put("detail", detail);
             d.put("state",  state);
             d.put("wasMapping", wasMapping);
+            d.put("stoppedForLoss", stoppedForLoss);
             d.put("autoRestart", autoRestart);
             pushService.pushToAllReliable(type, d);
         } catch (Exception e) {
@@ -344,6 +351,7 @@ public class FastLioWatchdogService {
         m.put("rssMb",        rssMb);
         m.put("rssWarnMb",    rssWarnMb);
         m.put("reason",       lastReason);
+        m.put("stoppedForLoss", stoppedForLoss);
         return m;
     }
 
@@ -352,6 +360,7 @@ public class FastLioWatchdogService {
         state = STATE_OK;
         lastOdomOkMs = System.currentTimeMillis();
         lastReason = "";
+        stoppedForLoss = false;
         log.info("[fast_lio看门狗] 状态已人工确认复位");
     }
 }

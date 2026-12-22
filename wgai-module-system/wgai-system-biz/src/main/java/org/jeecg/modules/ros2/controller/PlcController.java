@@ -4,6 +4,7 @@ import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.jeecg.common.api.vo.Result;
+import org.jeecg.modules.ros2.service.ManeuverService;
 import org.jeecg.modules.ros2.service.ObstacleGuardService;
 import org.jeecg.modules.ros2.service.RobotHardwareService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -33,6 +34,9 @@ public class PlcController {
 
     @Autowired
     private ObstacleGuardService obstacleGuardService;
+
+    @Autowired
+    private ManeuverService maneuverService;
 
     // ======================== 连接 ========================
 
@@ -69,6 +73,10 @@ public class PlcController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("plc",      hardwareService.plcInfo());
         m.put("feedback", hardwareService.readStatus());
+        m.put("feedbackFresh", hardwareService.hasFreshFeedback());
+        m.put("jogMaxRpm", hardwareService.getJogMaxRpm());
+        m.put("jogBlockReason", hardwareService.jogBlockReason());
+        m.put("navigationActive", maneuverService.isRunning());
         m.put("obstacle", obstacleGuardService.info());
         m.put("mode",     hardwareService.getCurrentMode());
         m.put("lastRpm",      hardwareService.getLastRpm());
@@ -96,6 +104,46 @@ public class PlcController {
     public Result<Map<String, Object>> setAutoNavRpm(@RequestParam("rpm") int rpm) {
         hardwareService.setAutoNavMaxRpm(rpm);
         return Result.OK(hardwareService.plcInfo());
+    }
+
+    @PostMapping("/manual/prepare")
+    public Result<String> prepareManual() {
+        try {
+            return Result.OK("已准备", hardwareService.prepareManual());
+        } catch (IllegalStateException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/manual/start")
+    public Result<String> startManual(@RequestParam("token") String token, @RequestParam("direction") String direction,
+                                      @RequestParam("rpm") int rpm, @RequestParam("angleDeg") double angleDeg) {
+        try {
+            maneuverService.startManual(token, direction, rpm, angleDeg);
+            return Result.OK("已执行");
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/manual/renew")
+    public Result<String> renewManual(@RequestParam("token") String token) {
+        try {
+            hardwareService.renewManual(token);
+            return Result.OK("已续期");
+        } catch (IllegalStateException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/manual/release")
+    public Result<String> releaseManual(@RequestParam("token") String token) {
+        try {
+            hardwareService.releaseManual(token);
+            return Result.OK("已释放");
+        } catch (Exception e) {
+            return Result.error("停车写入失败，请立即现场急停");
+        }
     }
 
     // ======================== 点位测试 ========================

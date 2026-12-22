@@ -1,5 +1,6 @@
 package org.jeecg.modules.ros2.controller;
 
+import org.jeecg.modules.ros2.service.NavigationGeometry;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
@@ -12,7 +13,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.google.gson.JsonObject;
+import com.google.gson.Gson;
+import org.jeecg.modules.ros2.model.DemoRoute;
+import org.jeecg.modules.ros2.model.ParkingBay;
+import org.jeecg.modules.ros2.service.ParkingPreview;
+import org.jeecg.modules.ros2.service.ManeuverService;
 import org.jeecg.modules.ros2.service.ObstacleGuardService;
+import org.jeecg.modules.ros2.service.ParkingRouteStore;
 import org.jeecg.modules.ros2.service.ROS2BridgeService;
 
 import javax.annotation.PostConstruct;
@@ -90,8 +97,7 @@ public class MapController {
      * Nav2 官方默认 BT(navigate_to/through_poses_w_replanning_and_recovery.xml)的
      * 恢复子树里硬编码了 <Spin/> 节点,bt_navigator 激活时会等 spin action server,
      * 等不到就直接 "Failed to bring up all requested nodes"。
-     * 这里生成两份去掉 Spin 节点的官方默认树副本,通过 default_nav_to_pose_bt_xml /
-     * default_nav_through_poses_bt_xml 覆盖掉,其余逻辑(重规划、清代价地图、倒车、等待)不变。
+     * 两份自定义树通过 default_nav_to_pose_bt_xml / default_nav_through_poses_bt_xml 加载。
      */
     private static final String BT_XML_DIR = "/home/ros/behavior_trees/";
     private static final String BT_XML_NAV_TO_POSE = BT_XML_DIR + "navigate_to_pose_no_spin.xml";
@@ -128,44 +134,39 @@ public class MapController {
     private static final double SCAN_MIN_H   = 0.1;
     private static final double SCAN_MAX_H   = 1.5;
 
-    /**
-     * 车体 footprint(扒粮机 AGV,长5.75m×宽2.05m,长宽比大,不能用圆形 robot_radius 近似)。
-     * 坐标以雷达安装点(= body 坐标系原点,fast_lio 惯例)为原点,x 轴指向前进方向(扒粮机构一端):
-     *   前端(扒粮机构): +0.55m  后端(履带底盘尾部): -5.20m
-     * 横向雷达**不在车身中线上**(现场实测): 距左侧边缘 +1.20m,距右侧边缘 -0.85m。
-     *
-     * ⚠ 2026-09-18 现场卷尺复测修正: 原值 前0.5/后-5.0/右-0.9 是估的。
-     *   **车尾少算了 20cm 是有后果的**: 机器人端 livox_self_filter 的过滤箱按 -5.0-0.15=-5.15 设,
-     *   而车尾实际在 -5.20 —— 整个 2.05m×2.3m 的车尾面都落在箱外没被滤掉,
-     *   每帧成千上万个"永远静止的近距离强反射点"进了 fast_lio 的配准输入,
-     *   把位移估计往小里拽(建图重影、里程计系统性偏小),还顺着 /cloud_registered → /scan
-     *   混进 AMCL 的观测里。定位设不准、一走就漂,根子在这。改完必须重建地图。
-     * 因此这是一个前后、左右都不对称的矩形,四个方向的数值都不能互相推导。
-     * 该数值必须与机器人端 livox_self_filter.py 的过滤箱体保持一致,否则
-     * "SLAM 输入过滤掉的车体范围"和"costmap 认为的车体范围"对不上。
-     *
-     * 车体自身点云(输送管/底盘)会落在这个多边形内,由 obstacle_layer 的
-     * footprint_clearing_enabled 自动清除为可通行区域,不再需要旧版 SELF_FILTER_RADIUS
-     * 那种"以雷达为圆心、不分方向"的全向 min-range 过滤(那是给宇树L1腿部360°自遮挡设计的,
-     * 对前后极不对称的这台车不适用)。
-     */
-    private static final double FP_FRONT = 0.55, FP_BACK = -5.20, FP_LEFT = 1.20, FP_RIGHT = -0.85;
-
     /** 以转向中心(base_link)为原点的 footprint 字符串，(cx,cy) 是转向中心在 body 系的坐标 */
     private static String navFootprint(double cx, double cy) {
-        double f = FP_FRONT - cx, b = FP_BACK - cx, l = FP_LEFT - cy, r = FP_RIGHT - cy;
-        return String.format("[[%.3f, %.3f], [%.3f, %.3f], [%.3f, %.3f], [%.3f, %.3f]]", f, r, f, l, b, l, b, r);
+        double[][] polygon = ParkingBay.sweptFootprint(new double[]{-cx, -cy, 0}, 0, 0);
+        java.util.StringJoiner result = new java.util.StringJoiner(", ", "[", "]");
+        for (double[] point : polygon) {
+            result.add(String.format(java.util.Locale.ROOT, "[%.3f, %.3f]", point[0], point[1]));
+        }
+        return result.toString();
     }
 
-    /** 舵角上限(°)，与 RobotHardwareService.STRAIGHT_MAX_ANGLE_DEG 一致 */
-    private static final double MAX_STEER_DEG = 45.0;
 
     /**
-     * Smac 最小转弯半径 = 等效轴距/tan(45°) × 本系数。
+     * Smac 最小转弯半径 = 左右满舵半径较大值 × 本系数。
      * 按车的物理极限去规划，RPP 跟踪时就没有任何舵角余量纠偏，弯道一偏就压线；留 20% 给控制器。
      */
     @Value("${ros.nav2.turn-radius-factor:1.2}")
     private double turnRadiusFactor;
+
+    // Nav2 only sees translation. Its fallback must cover Java's motion window and bounded steering pause.
+    @Value("${ros.nav2.progress-allowance-s:32.0}")
+    private double progressAllowanceS = 32.0;
+
+    @Value("${ros.navigation.steering-pause-max-s:30.0}")
+    private double steeringPauseMaxS = 30.0;
+
+    @Value("${ros.nav2.replan-interval-s:3.0}")
+    private double replanIntervalS = 3.0;
+
+    @Value("${ros.nav2.replan-distance-m:0.25}")
+    private double replanDistanceM = 0.25;
+
+    @Value("${ros.nav2.max-planning-time-s:18.0}")
+    private double planningTimeS = 18.0;
 
     /** 转向几何(等效轴距、转向中心)的唯一来源，热改参数也落在它身上 */
     @Autowired
@@ -190,11 +191,11 @@ public class MapController {
     private double globalFootprintPadding;
 
     /** Smac 倒车代价倍数，1.0 = 倒车和前进一样 */
-    @Value("${ros.nav2.reverse-penalty:1.5}")
+    @Value("${ros.nav2.reverse-penalty:2.5}")
     private double reversePenalty;
 
     /** Smac 左右换向代价，0 = 不罚 */
-    @Value("${ros.nav2.change-penalty:1.0}")
+    @Value("${ros.nav2.change-penalty:2.0}")
     private double changePenalty;
 
     /** Smac 走弯路代价倍数(≥1)，越大越偏好直线 */
@@ -269,6 +270,7 @@ public class MapController {
     @PostMapping("/load")
     @ApiOperation("切换到指定地图(通过 Nav2 service 热切换,无需重启)")
     public synchronized Result<Map<String, Object>> loadMap(@RequestBody Map<String, Object> params) {
+        if (demoManeuvers.getObject().isRunning()) return Result.error("请先结束导航任务，再切换地图");
         long t0 = System.currentTimeMillis();
         log.info("====== [load] 进入 loadMap, params={} ======", params);
         if (!mapLoading.compareAndSet(false, true)) {
@@ -343,6 +345,7 @@ public class MapController {
             scheduleHealthCheck(mapName);
 
             loadedMapName = mapName;
+            ros2BridgeService.resetNavigationDisplayPose();
             navigationPushService.clearNavigationSnapshot();
             log.info("[load] step8 组装响应并返回 (总+{}ms)", System.currentTimeMillis() - t0);
 
@@ -741,103 +744,83 @@ public class MapController {
      *      连自己的车头车尾都看不全。
      */
     /**
-     * 生成两份去掉 Spin 节点的 Nav2 官方默认行为树(每次写 nav2 参数时都重写,幂等)。
-     * 内容即官方 navigate_to/through_poses_w_replanning_and_recovery.xml,
-     * 仅从 RecoveryActions 的 RoundRobin 里删掉 <Spin spin_dist="1.57"/> 一行。
+     * 写 Nav2 参数时生成两份行为树。行驶时按时间和底盘位移双重限频，静止等舵不按时钟重算。
+     * 跟踪失败保留障碍，等待后重新规划。
      */
-    private void ensureBtXmlFiles() throws IOException {
-        File dir = new File(BT_XML_DIR);
-        if (!dir.exists()) dir.mkdirs();
+    private void writeBtXmlFiles(Path directory) throws IOException {
+        Files.createDirectories(directory);
 
-        String navToPose = "<root main_tree_to_execute=\"MainTree\">\n"
+        if (!Double.isFinite(replanIntervalS) || replanIntervalS <= 0 ||
+                !Double.isFinite(replanDistanceM) || replanDistanceM <= 0) {
+            throw new IllegalArgumentException("Nav2 重规划间隔和位移必须为正数");
+        }
+        // 新目标到来时停止旧跟踪，重新执行规划和 FollowPath。
+        // GlobalUpdatedGoal 在首次和目标变化时成功，下一拍返回失败，进入新的 Pipeline。
+        String beginTracking =
+                  "      <ReactiveFallback name=\"RestartOnGoalChange\">\n"
+                + "        <KeepRunningUntilFailure><GlobalUpdatedGoal/></KeepRunningUntilFailure>\n";
+        String beginWaypointTracking = beginTracking
+                + "        <PipelineSequence name=\"NavigateWithReplanning\">\n"
+                + "          <RateController hz=\"" + (1.0 / replanIntervalS) + "\">\n"
+                + "            <DistanceController distance=\"" + replanDistanceM
+                + "\" global_frame=\"map\" robot_base_frame=\"" + NAV_BASE_FRAME + "\">\n";
+        String endPlanning =
+                  "            </DistanceController>\n"
+                + "          </RateController>\n";
+        String endTracking = "      </ReactiveFallback>\n";
+
+        // FollowPath 的预测碰撞会使控制器停车。保留障碍，等待后重新求解，
+        // 不清除本地障碍再试走已知受阻的旧路径。
+        String header = "<root main_tree_to_execute=\"MainTree\">\n"
                 + "  <BehaviorTree ID=\"MainTree\">\n"
-                + "    <RecoveryNode number_of_retries=\"6\" name=\"NavigateRecovery\">\n"
-                + "      <PipelineSequence name=\"NavigateWithReplanning\">\n"
-                + "        <RateController hz=\"1.0\">\n"
-                + "          <RecoveryNode number_of_retries=\"1\" name=\"ComputePathToPose\">\n"
-                + "            <ComputePathToPose goal=\"{goal}\" path=\"{path}\" planner_id=\"GridBased\"/>\n"
-                + "            <ReactiveFallback name=\"ComputePathToPoseRecoveryFallback\">\n"
-                + "              <GoalUpdated/>\n"
-                + "              <ClearEntireCostmap name=\"ClearGlobalCostmap-Context\" service_name=\"global_costmap/clear_entirely_global_costmap\"/>\n"
-                + "            </ReactiveFallback>\n"
-                + "          </RecoveryNode>\n"
-                + "        </RateController>\n"
-                + "        <RecoveryNode number_of_retries=\"1\" name=\"FollowPath\">\n"
-                + "          <FollowPath path=\"{path}\" controller_id=\"FollowPath\"/>\n"
-                + "          <ReactiveFallback name=\"FollowPathRecoveryFallback\">\n"
-                + "            <GoalUpdated/>\n"
-                + "            <ClearEntireCostmap name=\"ClearLocalCostmap-Context\" service_name=\"local_costmap/clear_entirely_local_costmap\"/>\n"
-                + "          </ReactiveFallback>\n"
-                + "        </RecoveryNode>\n"
-                + "      </PipelineSequence>\n"
-                + "      <ReactiveFallback name=\"RecoveryFallback\">\n"
+                + "    <RecoveryNode number_of_retries=\"2\" name=\"NavigateRecovery\">\n";
+        String follow = "          <FollowPath path=\"{path}\" controller_id=\"FollowPath\"/>\n";
+        String recovery =
+                  "      <ReactiveFallback name=\"RecoveryFallback\">\n"
                 + "        <GoalUpdated/>\n"
-                + "        <RoundRobin name=\"RecoveryActions\">\n"
-                + "          <Sequence name=\"ClearingActions\">\n"
-                + "            <ClearEntireCostmap name=\"ClearLocalCostmap-Subtree\" service_name=\"local_costmap/clear_entirely_local_costmap\"/>\n"
-                + "            <ClearEntireCostmap name=\"ClearGlobalCostmap-Subtree\" service_name=\"global_costmap/clear_entirely_global_costmap\"/>\n"
-                + "          </Sequence>\n"
-                // ⚠ 去掉了官方树里的 <BackUp/>：雷达在车头、车尾是盲区，规划失败就闭眼倒 0.3m 不可接受
-                //   (现场日志一直刷 linearX=-0.05 "后退")。规划失败改由 ManeuverService 诊断后侧移重试
-                + "          <Wait wait_duration=\"5\"/>\n"
-                + "        </RoundRobin>\n"
+                + "        <Wait wait_duration=\"2\"/>\n"
                 + "      </ReactiveFallback>\n"
                 + "    </RecoveryNode>\n"
                 + "  </BehaviorTree>\n"
                 + "</root>\n";
-
-        String navThroughPoses = "<root main_tree_to_execute=\"MainTree\">\n"
-                + "  <BehaviorTree ID=\"MainTree\">\n"
-                + "    <RecoveryNode number_of_retries=\"6\" name=\"NavigateRecovery\">\n"
-                + "      <PipelineSequence name=\"NavigateWithReplanning\">\n"
-                + "        <RateController hz=\"1.0\">\n"
-                + "          <RecoveryNode number_of_retries=\"1\" name=\"ComputePathThroughPoses\">\n"
-                + "            <ComputePathThroughPoses goals=\"{goals}\" path=\"{path}\" planner_id=\"GridBased\"/>\n"
-                + "            <ReactiveFallback name=\"ComputePathThroughPosesRecoveryFallback\">\n"
-                + "              <GoalUpdated/>\n"
-                + "              <ClearEntireCostmap name=\"ClearGlobalCostmap-Context\" service_name=\"global_costmap/clear_entirely_global_costmap\"/>\n"
-                + "            </ReactiveFallback>\n"
-                + "          </RecoveryNode>\n"
-                + "        </RateController>\n"
-                + "        <RecoveryNode number_of_retries=\"1\" name=\"FollowPath\">\n"
-                + "          <FollowPath path=\"{path}\" controller_id=\"FollowPath\"/>\n"
-                + "          <ReactiveFallback name=\"FollowPathRecoveryFallback\">\n"
-                + "            <GoalUpdated/>\n"
-                + "            <ClearEntireCostmap name=\"ClearLocalCostmap-Context\" service_name=\"local_costmap/clear_entirely_local_costmap\"/>\n"
-                + "          </ReactiveFallback>\n"
-                + "        </RecoveryNode>\n"
+        // A memory Sequence leaves the current route in place while FollowPath is running.
+        String navToPose = header + beginTracking
+                + "        <Sequence name=\"PlanAndFollow\">\n"
+                + "          <ComputePathToPose goal=\"{goal}\" path=\"{path}\" planner_id=\"GridBased\"/>\n"
+                + follow + "        </Sequence>\n" + endTracking + recovery;
+        String navThroughPoses = header
+                + "      <PipelineSequence name=\"RemainingWaypoints\">\n"
+                + "        <RemovePassedGoals input_goals=\"{goals}\" output_goals=\"{goals}\" radius=\"0.5\"/>\n"
+                + beginWaypointTracking
+                + "              <ComputePathThroughPoses goals=\"{goals}\" path=\"{path}\" planner_id=\"GridBased\"/>\n"
+                + endPlanning + follow + "        </PipelineSequence>\n" + endTracking
                 + "      </PipelineSequence>\n"
-                + "      <ReactiveFallback name=\"RecoveryFallback\">\n"
-                + "        <GoalUpdated/>\n"
-                + "        <RoundRobin name=\"RecoveryActions\">\n"
-                + "          <Sequence name=\"ClearingActions\">\n"
-                + "            <ClearEntireCostmap name=\"ClearLocalCostmap-Subtree\" service_name=\"local_costmap/clear_entirely_local_costmap\"/>\n"
-                + "            <ClearEntireCostmap name=\"ClearGlobalCostmap-Subtree\" service_name=\"global_costmap/clear_entirely_global_costmap\"/>\n"
-                + "          </Sequence>\n"
-                // ⚠ 去掉了官方树里的 <BackUp/>：雷达在车头、车尾是盲区，规划失败就闭眼倒 0.3m 不可接受
-                //   (现场日志一直刷 linearX=-0.05 "后退")。规划失败改由 ManeuverService 诊断后侧移重试
-                + "          <Wait wait_duration=\"5\"/>\n"
-                + "        </RoundRobin>\n"
-                + "      </ReactiveFallback>\n"
-                + "    </RecoveryNode>\n"
-                + "  </BehaviorTree>\n"
-                + "</root>\n";
+                + recovery;
 
-        Files.write(new File(BT_XML_NAV_TO_POSE).toPath(), navToPose.getBytes(StandardCharsets.UTF_8));
-        Files.write(new File(BT_XML_NAV_THROUGH_POSES).toPath(), navThroughPoses.getBytes(StandardCharsets.UTF_8));
+        Files.write(directory.resolve(Paths.get(BT_XML_NAV_TO_POSE).getFileName()), navToPose.getBytes(StandardCharsets.UTF_8));
+        Files.write(directory.resolve(Paths.get(BT_XML_NAV_THROUGH_POSES).getFileName()), navThroughPoses.getBytes(StandardCharsets.UTF_8));
     }
 
     private void writeNav2Params(String filePath, double initX, double initY,
                                  double initTheta, String mapYamlPath) throws IOException {
 
-        ensureBtXmlFiles();
+        if (!Double.isFinite(progressAllowanceS) || progressAllowanceS <= 0) {
+            throw new IllegalArgumentException("ros.nav2.progress-allowance-s 必须为正数");
+        }
+        if (!Double.isFinite(steeringPauseMaxS) || steeringPauseMaxS < 0
+                || !Double.isFinite(progressAllowanceS + steeringPauseMaxS + 3.0)) {
+            throw new IllegalArgumentException("Nav2 打舵等待配置无效");
+        }
+        if (!Double.isFinite(planningTimeS) || planningTimeS <= 0) {
+            throw new IllegalArgumentException("ros.nav2.max-planning-time-s 必须为正数");
+        }
+        writeBtXmlFiles(Paths.get(BT_XML_DIR));
 
         // 转向几何：一处配置(plc.wheel.*)，这里、舵角换算、避障走廊、导航目标换算全用它
         double steerCx = obstacleGuardService.getSteerCenterX();
         double steerCy = obstacleGuardService.getSteerCenterY();
         String footprint = navFootprint(steerCx, steerCy);
-        double minTurnRadius = obstacleGuardService.getWheelbaseM()
-                / Math.tan(Math.toRadians(MAX_STEER_DEG)) * turnRadiusFactor;
+        double minTurnRadius = obstacleGuardService.planningRadiusM() * turnRadiusFactor;
         log.info("[nav2参数] base_link = body + ({}, {}), footprint={}, Smac 最小转弯半径={}m",
                 String.format("%.2f", steerCx), String.format("%.2f", steerCy), footprint,
                 String.format("%.2f", minTurnRadius));
@@ -852,8 +835,8 @@ public class MapController {
                 + "  ros__parameters:\n"
                 + "    parent_frame: " + BASE_FRAME + "\n"
                 + "    child_frame: " + NAV_BASE_FRAME + "\n"
-                + "    x: " + String.format("%.4f", steerCx) + "\n"
-                + "    y: " + String.format("%.4f", steerCy) + "\n"
+                + "    x: " + String.format(java.util.Locale.ROOT, "%.4f", steerCx) + "\n"
+                + "    y: " + String.format(java.util.Locale.ROOT, "%.4f", steerCy) + "\n"
                 + "\n"
                 + "amcl:\n"
                 + "  ros__parameters:\n"
@@ -870,7 +853,7 @@ public class MapController {
                 + "    laser_model_type: likelihood_field\n"
                 + "    laser_max_range: 30.0\n"
                 + "    laser_min_range: -1.0\n"
-                + "    resample_interval: 3\n"
+                + "    resample_interval: 1\n"
                 // ⚠ 不要往上调。likelihood_field 的计算量正比于 max_beams × 粒子数,
                 //   曾配 360 → 360×2000 = 72 万次查表/帧,AMCL 跟不上 10Hz 的 /scan,
                 //   它的 scan 消息过滤器队列(深度 10)一路攒满,实测处理的是 1.5 秒前的那帧。
@@ -879,13 +862,15 @@ public class MapController {
                 + "    max_beams: 60\n"
                 + "    max_particles: 2000\n"
                 + "    min_particles: 500\n"
-                + "    robot_model_type: nav2_amcl::DifferentialMotionModel\n"
+                // Four steering modules and forward-mounted body frame: allow lateral odometry.
+                // Keep body for /initialpose, /amcl_pose and the localization safety check.
+                + "    robot_model_type: nav2_amcl::OmniMotionModel\n"
                 // AMCL publishes scan_stamp + tolerance, not receipt time. Excessive future
                 // dating leaves newly created TF buffers unable to transform current scans.
                 // Reduce scan queues too; never hide old data by replacing its timestamp.
                 + "    transform_tolerance: 0.3\n"
-                + "    update_min_a: 0.2\n"
-                + "    update_min_d: 0.25\n"
+                + "    update_min_a: 0.05\n"
+                + "    update_min_d: 0.10\n"
                 + "    tf_broadcast: true\n"
                 + "    set_initial_pose: true\n"
                 + "    initial_pose:\n"
@@ -925,8 +910,8 @@ public class MapController {
                 + "    controller_plugins: [FollowPath]\n"
                 + "    progress_checker:\n"
                 + "      plugin: nav2_controller::SimpleProgressChecker\n"
-                + "      required_movement_radius: 0.5\n"
-                + "      movement_time_allowance: 10.0\n"
+                + "      required_movement_radius: 0.10\n"
+                + "      movement_time_allowance: " + (progressAllowanceS + steeringPauseMaxS + 3.0) + "\n"
                 + "    general_goal_checker:\n"
                 + "      stateful: True\n"
                 + "      plugin: nav2_controller::SimpleGoalChecker\n"
@@ -952,6 +937,7 @@ public class MapController {
                 // 纯旋转指令 Java 侧直接停车（见 RobotHardwareService#twistToPlcCommand），关闭原地转向；
                 // 允许倒车，配合 Smac REEDS_SHEPP 做多点掉头。⚠ RPP 规定这两个开关不能同时为 true
                 + "      use_rotate_to_heading: false\n"
+                + "      use_collision_detection: true\n"
                 + "      allow_reversing: true\n"
                 + "      max_angular_accel: 1.0\n"     // 起始值，需现场实测调整
                 + "\n"
@@ -972,7 +958,10 @@ public class MapController {
                 + "      height: 16\n"
                 + "      resolution: 0.05\n"
                 + "      footprint: \"" + footprint + "\"\n"
-                + "      plugins: [obstacle_layer, inflation_layer]\n"
+                + "      plugins: [static_layer, obstacle_layer, inflation_layer]\n"
+                + "      static_layer:\n"
+                + "        plugin: nav2_costmap_2d::StaticLayer\n"
+                + "        map_subscribe_transient_local: True\n"
                 + "      obstacle_layer:\n"
                 + "        plugin: nav2_costmap_2d::ObstacleLayer\n"
                 + "        enabled: True\n"
@@ -1075,18 +1064,14 @@ public class MapController {
                 + "    GridBased:\n"
                 + "      plugin: nav2_smac_planner/SmacPlannerHybrid\n"
                 + "      tolerance: 0.5\n"
-                + "      allow_unknown: true\n"
-                // ⚠ 2026-09-14 现场：0.05m 原分辨率下每次都卡满 max_planning_time(5s) 超时，
-                //   Humble 超时和真无路打的是同一句 "no valid path found"。
-                //   6m×2.4m 的车身每扩展一个节点都要沿整圈轮廓查格子(车太长，膨胀层给不出
-                //   "离障碍够远就跳过轮廓检查"的加速条件)，格子数减到 1/4 规划快约 4 倍。
-                //   降采样取的是 2×2 里的最大代价，偏保守，不会把障碍降没。
-                + "      downsample_costmap: true\n"
-                + "      downsampling_factor: 2\n"
+                + "      allow_unknown: false\n"
+                // 保留 5cm 原栅格。10cm 最大代价降采样会额外占用窄口边缘空间。
+                + "      downsample_costmap: false\n"
+                + "      downsampling_factor: 1\n"
                 + "      max_iterations: 1000000\n"
                 + "      max_on_approach_iterations: 1000\n"
-                + "      max_planning_time: 10.0\n"
-                // = 等效轴距(plc.wheel.wheelbase-m)/tan45° × ros.nav2.turn-radius-factor，参考点是 base_link(转向中心)。
+                + "      max_planning_time: " + planningTimeS + "\n"
+                // = 左右满舵半径较大值 × ros.nav2.turn-radius-factor，参考点是 base_link(转向中心)。
                 // 现场若发现规划出的弯车实际打不过来, 调 factor 或重新标定等效轴距, 不要去动 footprint。
                 + "      minimum_turning_radius: " + String.format("%.2f", minTurnRadius) + "\n"
                 // REEDS_SHEPP 允许倒车, 和 RPP 的 allow_reversing:true 对齐 ——
@@ -1104,8 +1089,8 @@ public class MapController {
                 + "      cost_penalty: 2.0\n"
                 + "      retrospective_penalty: 0.015\n"
                 + "      lookup_table_size: 20.0\n"
-                // 目标不变时复用障碍启发表。BT 每秒重规划一次，不缓存就每次从头算一遍整图
-                + "      cache_obstacle_heuristic: true\n"
+                // 路径失效需要重规划时，仍可复用同一目标的障碍启发表。
+                + "      cache_obstacle_heuristic: false\n"
                 // ⚠ 关掉平滑。Humble 的 Smac 平滑器挪动路径点时只查"路径点本身"那一格的代价，
                 //   不做 footprint 碰撞检测 —— Hybrid-A* 按整车轮廓搜出来的安全路径，
                 //   被它往弯道内侧一拉，车身就压墙了。Hybrid-A* 的运动基元本身就是满足
@@ -1522,6 +1507,7 @@ public class MapController {
     @PostMapping("/erase")
     @ApiOperation("擦除当前地图的一块矩形区域(涂成空闲)并热加载")
     public synchronized Result<Map<String, Object>> eraseRect(@RequestBody Map<String, Double> body) {
+        if (demoManeuvers.getObject().isRunning()) return Result.error("请先结束导航任务，再编辑地图");
         try {
             String name = currentMapName();
             if (name == null) return Result.error("当前没有加载地图");
@@ -1541,6 +1527,7 @@ public class MapController {
     @PostMapping("/erase/undo")
     @ApiOperation("撤销最后一块擦除")
     public synchronized Result<Map<String, Object>> eraseUndo() {
+        if (demoManeuvers.getObject().isRunning()) return Result.error("请先结束导航任务，再编辑地图");
         try {
             String name = currentMapName();
             if (name == null) return Result.error("当前没有加载地图");
@@ -1559,6 +1546,7 @@ public class MapController {
     @PostMapping("/erase/restore")
     @ApiOperation("恢复原图(丢弃全部擦除)")
     public synchronized Result<Map<String, Object>> eraseRestore() {
+        if (demoManeuvers.getObject().isRunning()) return Result.error("请先结束导航任务，再编辑地图");
         try {
             String name = currentMapName();
             if (name == null) return Result.error("当前没有加载地图");
@@ -1682,9 +1670,349 @@ public class MapController {
     @Autowired
     private org.jeecg.modules.ros2.service.WebSocketPushService navigationPushService;
 
+    public Map<String, Object> navigationGeometrySnapshot() {
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("javaFootprint", navFootprint(ObstacleGuardService.CHASSIS_X, ObstacleGuardService.CHASSIS_Y));
+        result.put("javaBaseLinkXM", ObstacleGuardService.CHASSIS_X);
+        result.put("javaBaseLinkYM", ObstacleGuardService.CHASSIS_Y);
+        result.put("javaBodyLengthM", ObstacleGuardService.FOOTPRINT_FRONT_M - ObstacleGuardService.FOOTPRINT_BACK_M);
+        result.put("javaBodyWidthM", ObstacleGuardService.FOOTPRINT_LEFT_M + ObstacleGuardService.FOOTPRINT_RIGHT_M);
+        try (java.util.stream.Stream<String> lines = Files.lines(Paths.get(NAV2_PARAMS_PATH), StandardCharsets.UTF_8)) {
+            result.put("nav2YamlOnDisk", lines.limit(2000).map(String::trim)
+                    .filter(line -> line.startsWith("footprint:") || line.startsWith("footprint_padding:")
+                            || line.startsWith("movement_time_allowance:") || line.startsWith("planner_plugins:")
+                            || line.startsWith("max_planning_time:") || line.startsWith("minimum_turning_radius:") || line.startsWith("downsample_costmap:")
+                            || line.startsWith("use_collision_detection:") || line.startsWith("default_nav_to_pose_bt_xml:"))
+                    .collect(java.util.stream.Collectors.toList()));
+        } catch (IOException e) {
+            result.put("nav2YamlOnDisk", null);
+        }
+        try (java.util.stream.Stream<String> lines = Files.lines(Paths.get(BT_XML_NAV_TO_POSE), StandardCharsets.UTF_8)) {
+            result.put("javaGeneratedTreeOnDisk", lines.limit(500).map(String::trim)
+                    .filter(line -> line.contains("PlanAndFollow") || line.contains("<GoalUpdatedController") || line.contains("<DistanceController ") || line.contains("<RateController ") || line.contains("<IsPathValid ")
+                            || line.contains("<ComputePathToPose ") || line.contains("<GlobalUpdatedGoal"))
+                    .collect(java.util.stream.Collectors.toList()));
+        } catch (IOException e) {
+            result.put("javaGeneratedTreeOnDisk", null);
+        }
+        return result;
+    }
+
     public String navigationMapName() {
         try { return currentMapName(); }
         catch (IOException e) { log.debug("读取当前地图名失败: {}", e.getMessage()); return loadedMapName; }
+    }
+
+    @Autowired
+    private org.springframework.beans.factory.ObjectProvider<ManeuverService> demoManeuvers;
+
+    public synchronized DemoRoute readDemoRoute(String mapName) throws IOException {
+        Path file = demoRouteFile(mapName);
+        if (!Files.exists(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(file) > 8192) {
+            throw new IOException("演示路线文件无效");
+        }
+        DemoRoute route = new Gson().fromJson(new String(Files.readAllBytes(file), StandardCharsets.UTF_8), DemoRoute.class);
+        if (route == null || !mapName.equals(route.mapName)) throw new IOException("演示路线与地图不匹配");
+        route.validate();
+        return route;
+    }
+
+    public synchronized void saveDemoRoute(DemoRoute route) throws IOException {
+        route.validate();
+        if (demoManeuvers.getObject().isDemoRunning()) throw new IllegalArgumentException("演示运行中，不能修改路线");
+        Path file = demoRouteFile(route.mapName);
+        Path temp = Files.createTempFile(file.getParent(), ".demo-route-", ".tmp");
+        try {
+            Files.write(temp, new Gson().toJson(route).getBytes(StandardCharsets.UTF_8));
+            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    public synchronized Map<String, Object> readParkingRoute(String mapName) throws IOException {
+        return org.jeecg.modules.ros2.service.ParkingRouteStore.read(Paths.get(MAP_DIR), mapName);
+    }
+
+    public synchronized Map<String, Object> saveParkingRoute(String mapName, String routeId) throws IOException {
+        if (demoManeuvers.getObject().isDemoRunning()) throw new IllegalArgumentException("演示运行中，不能保存回库路线");
+        return org.jeecg.modules.ros2.service.ParkingRouteStore.save(Paths.get(MAP_DIR), mapName, routeId);
+    }
+
+    public synchronized org.jeecg.modules.ros2.service.ParkingRouteStore.Route readSavedParkingRoundTrip(String mapName) throws IOException {
+        return org.jeecg.modules.ros2.service.ParkingRouteStore.readSavedRoundTrip(Paths.get(MAP_DIR), mapName);
+    }
+
+    public synchronized ParkingRouteStore.SavedBay readCustomParking(String mapName) throws IOException {
+        return ParkingRouteStore.readCustom(customParkingDirectory(), mapName);
+    }
+
+    public Path passageDirectory() { return customParkingDirectory(); }
+
+    protected Path customParkingDirectory() {
+        return Paths.get(MAP_DIR);
+    }
+
+    public synchronized Map<String, Object> recalculateParking(ParkingBay draft) throws IOException {
+        if (draft == null) throw new IllegalArgumentException("请先设置停车位和车头方向");
+        DemoRoute.validateMapName(draft.mapName);
+        DemoRoute.validatePose(draft.parking);
+        if (!draft.mapName.equals(currentMapName())) throw new IllegalArgumentException("请先加载车位所属地图");
+        StaticGrid grid = loadStaticGrid(draft.mapName, true);
+        if (grid == null) throw new IllegalStateException("无法读取当前地图的栅格和坐标");
+        ManeuverService maneuvers = demoManeuvers.getObject();
+        double pad = getGlobalFootprintPadding();
+        // Longer straight sweeps contain every shorter sweep. Keep the original demo's 1.89 m maximum.
+        int low = 50, high = 189;
+        if (!maneuvers.allowsParkingReverse(0.5)) throw new IllegalArgumentException("当前倒车限制不允许至少 0.50 m 的往返");
+        while (low < high) {
+            int mid = (low + high + 1) / 2;
+            double distance = mid / 100.0;
+            if (maneuvers.allowsParkingReverse(distance) &&
+                    scanGrid(grid, ParkingBay.sweptFootprint(draft.parking, distance, pad), 1, null, true) == 0) {
+                low = mid;
+            } else high = mid - 1;
+        }
+        double[] p = draft.parking;
+        ParkingBay candidate = new ParkingBay();
+        candidate.mapName = draft.mapName;
+        candidate.accessLeftM = draft.accessLeftM;
+        candidate.parking = p.clone();
+        candidate.staging = new double[]{p[0] + low / 100.0 * Math.cos(p[2]),
+                p[1] + low / 100.0 * Math.sin(p[2]), p[2]};
+        return checkParkingGrid(candidate.aligned(), grid, pad);
+    }
+
+    public synchronized Map<String, Object> checkCustomParking(ParkingBay draft) throws IOException {
+        if (draft == null) throw new IllegalArgumentException("请设置停车位和库外对准点");
+        ParkingBay bay = draft.aligned();
+        if (!bay.mapName.equals(currentMapName())) throw new IllegalArgumentException("请先加载车位所属地图");
+        if (bay.steps != null) {
+            StaticGrid grid = loadStaticGrid(bay.mapName, true);
+            if (grid == null) throw new IllegalStateException("地图不可用，无法验算入库路线");
+            return checkEntryGrid(bay, grid);
+        }
+        double distance = bay.distanceM();
+        if (!demoManeuvers.getObject().allowsParkingReverse(distance)) {
+            throw new IllegalArgumentException("倒车距离超过现有连续倒车上限，或倒车限速为零");
+        }
+        StaticGrid grid = loadStaticGrid(bay.mapName, true);
+        if (grid == null) throw new IllegalStateException("该地图的栅格文件或坐标不支持直线回库验算");
+        return checkParkingGrid(bay, grid, getGlobalFootprintPadding());
+    }
+
+    private Map<String, Object> checkEntryGrid(ParkingBay bay, StaticGrid grid) {
+        ManeuverService service = demoManeuvers.getObject();
+        double pad = getGlobalFootprintPadding();
+        List<double[][]> sweeps = new ArrayList<>();
+        List<double[]> blocked = new ArrayList<>();
+        List<Integer> conflicts = new ArrayList<>();
+        double[] pose = bay.access;
+        double reverse = 0;
+        for (int i = 0; i < bay.steps.length; i++) {
+            ParkingBay.Step step = bay.steps[i];
+            if ("forward".equals(step.mode)) reverse = 0;
+            if ("reverse".equals(step.mode)) {
+                reverse += step.value;
+                if (!service.allowsParkingReverse(reverse)) {
+                    throw new IllegalArgumentException("第 " + (i+1) + " 段累计倒车超过连续倒车上限");
+                }
+            }
+            if (step.lateral() && !service.allowsParkingShift(step.value)) {
+                throw new IllegalArgumentException("第 " + (i+1) + " 段超过单次平移上限");
+            }
+            double[][] sweep = step.sweep(pose, pad, step.rotation() ? service.parkingRotationRadius(pad) : 0);
+            sweeps.add(sweep);
+            if (scanGrid(grid, sweep, 50, blocked, true) > 0) conflicts.add(i + 1);
+            pose = step.at(pose, 1);
+        }
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("bay", bay);
+        result.put("sweeps", sweeps);
+        result.put("blocked", blocked);
+        result.put("conflicts", conflicts);
+        result.put("resolutionM", grid.res);
+        result.put("clear", conflicts.isEmpty());
+        if (conflicts.isEmpty()) {
+            ParkingRouteStore.Route route = ParkingRouteStore.customRoute(bay);
+            result.put("route", route);
+            String warning = service.parkingExitWarning(route);
+            if (warning != null) result.put("exitWarning", warning);
+        }
+        return result;
+    }
+
+    private Map<String, Object> checkParkingGrid(ParkingBay bay, StaticGrid grid, double pad) {
+        double distance = bay.distanceM();
+        double[][] sweep = ParkingBay.sweptFootprint(bay.parking, distance, pad);
+        List<double[]> blocked = new ArrayList<>();
+        scanGrid(grid, sweep, 150, blocked, true);
+        if (bay.accessLeftM != 0) {
+            if (!demoManeuvers.getObject().allowsParkingShift(bay.accessLeftM)) {
+                throw new IllegalArgumentException("接入点偏移超过单次平移上限");
+            }
+            scanGrid(grid, bay.lateralSweep(pad), 150, blocked, true);
+        }
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("bay", bay);
+        result.put("distanceM", distance);
+        result.put("paddingM", pad);
+        result.put("sweep", sweep);
+        if (bay.accessLeftM != 0) result.put("lateralSweep", bay.lateralSweep(pad));
+        result.put("blocked", blocked);
+        result.put("resolutionM", grid.res);
+        result.put("clear", blocked.isEmpty());
+        if (blocked.isEmpty()) {
+            int low = 0, high = 51;
+            while (high - low > 1) {
+                int mid = (low + high) / 2;
+                double[][] expanded = ParkingBay.sweptFootprint(bay.parking, distance, pad + mid / 100.0);
+                if (scanGrid(grid, expanded, 1, null, true) == 0 && (bay.accessLeftM == 0 ||
+                        scanGrid(grid, bay.lateralSweep(pad + mid / 100.0), 1, null, true) == 0)) low = mid;
+                else high = mid;
+            }
+            result.put("extraClearanceCm", low);
+            result.put("route", ParkingRouteStore.customRoute(bay));
+        }
+        return result;
+    }
+
+    public synchronized ParkingRouteStore.SavedBay saveCustomParking(ParkingBay draft) throws IOException {
+        if (demoManeuvers.getObject().isRunning()) throw new IllegalArgumentException("导航运行中，不能修改车位");
+        Map<String, Object> check = checkCustomParking(draft);
+        if (!Boolean.TRUE.equals(check.get("clear"))) throw new IllegalArgumentException("入库路线压到障碍或未知区域");
+        return ParkingRouteStore.saveCustom(customParkingDirectory(), (ParkingBay) check.get("bay"));
+    }
+
+    public synchronized ParkingRouteStore.Route readSavedCustomParkingRoute(String mapName) throws IOException {
+        ParkingRouteStore.SavedBay saved = readCustomParking(mapName);
+        if (saved == null) throw new IllegalArgumentException("请先检查并保存自定义车位");
+        if (!saved.mapMatches) throw new IllegalArgumentException("地图已变化，请重新检查并保存车位");
+        Map<String, Object> check = checkCustomParking(saved.bay);
+        if (!Boolean.TRUE.equals(check.get("clear"))) throw new IllegalArgumentException("入库路线压到障碍或未知区域");
+        return ParkingRouteStore.customRoute((ParkingBay) check.get("bay"));
+    }
+
+    public String parkingPreviewRevision(String mapName, double[] destination) throws IOException {
+        return ParkingRouteStore.savedRevision(customParkingDirectory(), mapName)
+                + "/" + java.util.Arrays.toString(destination) + "/" + getGlobalFootprintPadding()
+                + "/rect-forward-projection-v1/" + (obstacleGuardService.planningRadiusM() * turnRadiusFactor);
+    }
+
+    // Bind the start request to a successful two-leg Nav2 response. Static estimates have no such ticket.
+    private static final class DemoPlan {
+        final String revision;
+        final double[][][] paths = new double[2][][];
+        DemoPlan(String revision, List<ParkingPreview.Leg> legs) {
+            this.revision = revision;
+            for (ParkingPreview.Leg leg : legs) {
+                if ("前往终点".equals(leg.phase)) paths[0] = leg.points;
+                if ("返回接入点".equals(leg.phase)) paths[1] = leg.points;
+            }
+        }
+    }
+
+    synchronized double[][][] confirmedPaths(String ticket) {
+        DemoPlan plan = nav2Previews.get(ticket);
+        if (plan == null) throw new IllegalArgumentException("预览已失效");
+        return plan.paths;
+    }
+
+    private final Map<String, DemoPlan> nav2Previews = new java.util.LinkedHashMap<>();
+
+    public synchronized boolean matchesNav2Preview(String ticket, String mapName, double[] destination) throws IOException {
+        DemoPlan expected = nav2Previews.get(ticket);
+        return expected != null && expected.revision.equals(parkingPreviewRevision(mapName, destination));
+    }
+
+    public Map<String, Object> previewNav2Demo(String mapName, double[] destination) throws IOException {
+        DemoRoute.validatePose(destination);
+        ManeuverService service = demoManeuvers.getObject();
+        final ParkingRouteStore.Route route;
+        final String revision;
+        synchronized (this) {
+            route = readSavedCustomParkingRoute(mapName);
+            service.validateParkingDemo(route, destination);
+            revision = parkingPreviewRevision(mapName, destination);
+            StaticGrid grid = loadStaticGrid(mapName, true);
+            if (grid == null || scanGrid(grid, ParkingBay.sweptFootprint(destination, 0, getGlobalFootprintPadding()),
+                    1, null, true) > 0) throw new IllegalArgumentException("终点车身覆盖障碍、未知区域或地图外");
+        }
+        // Never hold the map lock across network waits. A map switch invalidates both legs.
+        List<ParkingPreview.Leg> legs = service.nav2Preview(route, destination);
+        String ticket = java.util.UUID.randomUUID().toString();
+        synchronized (this) {
+            ParkingRouteStore.SavedBay saved = readCustomParking(mapName);
+            if (!mapName.equals(currentMapName()) || saved == null || !saved.mapMatches ||
+                    !revision.equals(parkingPreviewRevision(mapName, destination))) {
+                throw new IllegalArgumentException("规划期间地图或路线已变更，请重新预览");
+            }
+            if (nav2Previews.size() >= 64) nav2Previews.remove(nav2Previews.keySet().iterator().next());
+            nav2Previews.put(ticket, new DemoPlan(revision, legs));
+        }
+        Map<String,Object> result = new java.util.LinkedHashMap<>();
+        result.put("legs", legs);
+        result.put("source", "nav2");
+        result.put("revision", ticket);
+        return result;
+    }
+
+    /** Snapshot under the map lock, then release it before searching. No ROS or PLC calls. */
+    public Map<String, Object> previewParkingDemo(String mapName, double[] destination) throws IOException {
+        DemoRoute.validatePose(destination);
+        final StaticGrid grid;
+        final ParkingRouteStore.Route route;
+        final String revision;
+        final double pad, radius;
+        ManeuverService service = demoManeuvers.getObject();
+        synchronized (this) {
+            route = readSavedCustomParkingRoute(mapName);
+            service.validateParkingDemo(route, destination);
+            revision = parkingPreviewRevision(mapName, destination);
+            grid = loadStaticGrid(mapName, true);
+            if (grid == null) throw new IllegalArgumentException("静态地图不可用");
+            pad = getGlobalFootprintPadding();
+            radius = obstacleGuardService.planningRadiusM() * turnRadiusFactor;
+        }
+        java.util.BitSet blocked = new java.util.BitSet(grid.free.length);
+        for (int i = 0; i < grid.free.length; i++) if (!grid.free[i]) blocked.set(i);
+        ParkingPreview planner = new ParkingPreview(radius, pose ->
+                previewFree(grid, blocked, ParkingBay.sweptFootprint(pose, 0, pad)), service::allowsParkingReverse);
+        Map<String, Object> result = new java.util.LinkedHashMap<>();
+        result.put("source", "static");
+        result.put("legs", planner.plan(route, destination));
+        result.put("revision", revision);
+        return result;
+    }
+
+    private static boolean previewFree(StaticGrid g, java.util.BitSet blocked, double[][] polygon) {
+        int left = g.w, right = -1, bottom = g.h, top = -1;
+        for (double[] pt : polygon) {
+            int x = (int)Math.floor((pt[0] - g.ox)/g.res);
+            int y = (int)Math.floor((pt[1] - g.oy)/g.res);
+            if (x < 0 || x >= g.w || y < 0 || y >= g.h) return false;
+            left = Math.min(left, Math.max(0, x-1));
+            right = Math.max(right, x);
+            bottom = Math.min(bottom, Math.max(0, y-1));
+            top = Math.max(top, y);
+        }
+        for (int row = bottom; row <= top; row++) {
+            int base = row * g.w;
+            for (int index = blocked.nextSetBit(base + left); index >= 0 && index <= base + right;
+                 index = blocked.nextSetBit(index + 1)) {
+                double x = g.ox + (index-base+0.5)*g.res, y = g.oy + (row+0.5)*g.res;
+                if (org.jeecg.modules.ros2.service.NavigationGeometry.cellIntersects(polygon, x, y, g.res)) return false;
+            }
+        }
+        return true;
+    }
+
+    private Path demoRouteFile(String mapName) {
+        DemoRoute.validateMapName(mapName);
+        Path directory = Paths.get(MAP_DIR);
+        if (!Files.isRegularFile(directory.resolve(mapName + ".yaml"))) throw new IllegalArgumentException("地图不存在");
+        return directory.resolve(mapName + "_demo_route.json");
     }
 
     private String currentMapName() throws IOException {
@@ -1708,22 +2036,43 @@ public class MapController {
         StaticGrid g = staticGrid;
         if (g != null && g.name.equals(name) && g.mtime == pgm.lastModified()) return g;
 
+        g = loadStaticGrid(name, false);
+        staticGrid = g;
+        return g;
+    }
+
+    private StaticGrid loadStaticGrid(String name, boolean verifyGeometry) throws IOException {
+        Path directory = verifyGeometry ? customParkingDirectory() : Paths.get(MAP_DIR);
+        File yaml = directory.resolve(name + ".yaml").toFile(), pgm = directory.resolve(name + ".pgm").toFile();
+        if (!yaml.isFile() || !pgm.isFile()) return null;
         double res = 0.05, ox = 0, oy = 0, freeTh = 0.196, occTh = 0.65;
-        boolean negate = false;
+        boolean negate = false, zeroYaw = false, sameImage = false;
         for (String line : Files.readAllLines(yaml.toPath(), StandardCharsets.UTF_8)) {
             line = line.trim();
             if (line.startsWith("resolution:"))           res = Double.parseDouble(line.substring(11).trim());
             else if (line.startsWith("free_thresh:"))     freeTh = Double.parseDouble(line.substring(12).trim());
             else if (line.startsWith("occupied_thresh:")) occTh = Double.parseDouble(line.substring(16).trim());
             else if (line.startsWith("negate:"))          negate = "1".equals(line.substring(7).trim());
+            else if (verifyGeometry && line.startsWith("image:")) {
+                String image = line.substring(6).trim();
+                if (image.length() >= 2 && (image.startsWith("\"") && image.endsWith("\"")
+                        || image.startsWith("'") && image.endsWith("'"))) {
+                    image = image.substring(1, image.length() - 1);
+                }
+                Path path = pgm.toPath().toAbsolutePath();
+                sameImage = !image.isEmpty() && path.getParent().resolve(image).normalize().equals(path.normalize());
+            }
             else if (line.startsWith("origin:")) {
                 String[] p = line.replaceAll(".*\\[(.*)\\].*", "$1").split(",");
                 ox = Double.parseDouble(p[0].trim());
                 oy = Double.parseDouble(p[1].trim());
+                zeroYaw = !verifyGeometry || p.length == 3 && Math.abs(Double.parseDouble(p[2].trim())) < 1e-9;
             }
         }
+        if (verifyGeometry && (!zeroYaw || !sameImage || !Double.isFinite(res) || res <= 0
+                || !Double.isFinite(ox) || !Double.isFinite(oy))) return null;
         BufferedImage img = readPgm(pgm);
-        g = new StaticGrid();
+        StaticGrid g = new StaticGrid();
         g.name = name; g.mtime = pgm.lastModified();
         g.w = img.getWidth(); g.h = img.getHeight(); g.res = res; g.ox = ox; g.oy = oy;
         g.free = new boolean[g.w * g.h];
@@ -1738,7 +2087,6 @@ public class MapController {
                 g.occupied[i] = p > occTh;
             }
         }
-        staticGrid = g;
         log.info("[静态地图校验] 已载入 {} ({}x{} @ {}m)", name, g.w, g.h, res);
         return g;
     }
@@ -1770,7 +2118,7 @@ public class MapController {
     }
 
     /**
-     * 按 Smac 的口径查多边形压没压到**障碍格**(未知格不算，planner 配的 allow_unknown: true；出图也算障碍)。
+     * 按 Smac 的口径查多边形压没压到**障碍格**(这里仅报告已知障碍和图外，未知区由规划器拒绝)。
      * 用来在发目标前就告诉现场"这个位姿车身放不下"，不用等 Nav2 搜满 100 万次再报一句没头没尾的失败。
      * @return null = 没压到；否则是命中数量和前几个坐标；地图不可用返回 null(不拦，交给 Nav2)
      */
@@ -1791,9 +2139,85 @@ public class MapController {
         return out;
     }
 
-    /** 多边形内是否压到任何障碍格。只要是非/是，命中第一个就返回，找可行位姿时要跑几百次 */
+    /** 规划机动要求扫掠区域全部已知且可通行，包括车尾。 */
+    public boolean knownFreeSweep(double[][] polygon) {
+        try {
+            StaticGrid grid = currentStaticGrid();
+            return grid != null && scanGrid(grid, polygon, 1, null, true) == 0;
+        } catch (IOException e) {
+            throw new IllegalStateException("窄弯扫掠检查无法读取静态地图", e);
+        }
+    }
+
     public boolean staticMapPolygonHasOccupied(double[][] poly) {
         return scanOccupied(poly, 1, null) > 0;
+    }
+
+    /** 起点尾角例外不得覆盖地图边界。前进轮廓涉及的全部栅格必须已知且空闲。 */
+    public boolean canDepartForward(double[] radar) {
+        StaticGrid grid;
+        try { grid = currentStaticGrid(); }
+        catch (IOException e) { throw new IllegalStateException("读取起步地图失败", e); }
+        if (grid == null || !Double.isFinite(grid.res) || grid.res <= 0) return false;
+        for (double[] p : ParkingBay.sweptFootprint(radar, 0, 0)) {
+            if (p[0] <= grid.ox || p[1] <= grid.oy || p[0] >= grid.ox + grid.w * grid.res
+                    || p[1] >= grid.oy + grid.h * grid.res) return false;
+        }
+        return scanGrid(grid, NavigationGeometry.forwardHull(radar, 0, 0), 1, null, true) == 0;
+    }
+
+    /**
+     * Sweep the whole rectangle around the chassis centre. Distance is signed travel
+     * along the arc, not radial clearance to a parallel wall. Read the grid once.
+     */
+    public double predictedWallDistance(double[] radar, double curvature, double travel) {
+        return predictedWallDistance(radar, curvature, travel, false);
+    }
+
+    public double predictedWallDistance(double[] radar, double curvature, double travel, boolean forwardStart) {
+        boolean tapered = forwardStart && travel > 0;
+        if (!Double.isFinite(curvature) || !Double.isFinite(travel) || travel == 0) {
+            throw new IllegalArgumentException("预测转弯半径或停车距离无效");
+        }
+        StaticGrid grid;
+        try { grid = currentStaticGrid(); }
+        catch (IOException e) { throw new IllegalStateException("无法读取静态地图", e); }
+        if (grid == null || !Double.isFinite(grid.res) || grid.res <= 0) {
+            throw new IllegalStateException("预测所需地图不可用");
+        }
+        double dx = ObstacleGuardService.CHASSIS_X, dy = ObstacleGuardService.CHASSIS_Y;
+        double yaw = radar[2], c = Math.cos(yaw), s = Math.sin(yaw);
+        double x = radar[0] + c * dx - s * dy, y = radar[1] + s * dx + c * dy;
+        // 3.14 m bounds the furthest corner from base_link. Each midpoint box
+        // grows by the maximum corner travel to either end of its interval.
+        double cornerFactor = 1 + Math.abs(curvature) * Math.hypot(2.95, 1.05);
+        int count = (int) Math.ceil(Math.abs(travel) * cornerFactor / grid.res);
+        if (count < 1 || count > 2048) throw new IllegalArgumentException("预测范围超出地图采样限制");
+        double step = travel / count, pad = Math.abs(step) * cornerFactor / 2;
+        if (curvature == 0.0) {
+            // 直行的连续扫掠是同宽矩形，只延长纵向。倒车从区间后端向正 X 扫。
+            for (int i = 0; i < count; i++) {
+                double offset = step > 0 ? i * step : (i + 1) * step;
+                double[] start = {radar[0] + c * offset, radar[1] + s * offset, yaw};
+                if (scanGrid(grid, tapered ? NavigationGeometry.forwardHull(start, step, 0)
+                        : ParkingBay.sweptFootprint(start, Math.abs(step), 0),
+                        1, null, true) != 0) return Math.abs(i * step);
+            }
+            return Double.POSITIVE_INFINITY;
+        }
+        for (int i = 0; i < count; i++) {
+            double d = (i + 0.5) * step, turn = d * curvature, a = yaw + turn;
+            double chord = Math.abs(turn) < 1e-8 ? d : 2 * Math.sin(turn / 2) / curvature;
+            double px = x + chord * Math.cos(yaw + turn / 2);
+            double py = y + chord * Math.sin(yaw + turn / 2);
+            double[] predicted = {px - Math.cos(a) * dx + Math.sin(a) * dy,
+                    py - Math.sin(a) * dx - Math.cos(a) * dy, a};
+            if (scanGrid(grid, tapered ? NavigationGeometry.forwardHull(predicted, 0, pad)
+                    : ParkingBay.sweptFootprint(predicted, 0, pad), 1, null, true) != 0) {
+                return Math.abs(i * step);
+            }
+        }
+        return Double.POSITIVE_INFINITY;
     }
 
     public double getStaticMapResolution() {
@@ -1808,28 +2232,32 @@ public class MapController {
         try {
             StaticGrid g = currentStaticGrid();
             if (g == null) throw new IllegalStateException("当前静态地图不可用，无法检查车身压线");
-            double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
-            for (double[] p : poly) {
-                minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
-                minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
-            }
-            int c0 = (int) Math.floor((minX - g.ox) / g.res) - 1, c1 = (int) Math.floor((maxX - g.ox) / g.res);
-            int r0 = (int) Math.floor((minY - g.oy) / g.res) - 1, r1 = (int) Math.floor((maxY - g.oy) / g.res);
-            int hits = 0;
-            for (int r = r0; r <= r1; r++) {
-                for (int c = c0; c <= c1; c++) {
-                    boolean occupied = c < 0 || r < 0 || c >= g.w || r >= g.h || g.occupied[r * g.w + c];
-                    if (!occupied) continue;
-                    double x = g.ox + (c + 0.5) * g.res, y = g.oy + (r + 0.5) * g.res;
-                    if (!org.jeecg.modules.ros2.service.NavigationGeometry.cellIntersects(poly, x, y, g.res)) continue;
-                    if (out != null) out.add(new double[]{x, y});
-                    if (++hits >= max) return hits;
-                }
-            }
-            return hits;
+            return scanGrid(g, poly, max, out, false);
         } catch (IOException e) {
             throw new IllegalStateException("读取静态地图失败: " + e.getMessage(), e);
         }
+    }
+
+    private static int scanGrid(StaticGrid g, double[][] poly, int max, List<double[]> out, boolean requireKnownFree) {
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+        for (double[] p : poly) {
+            minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+            minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+        }
+        int c0 = (int) Math.floor((minX - g.ox) / g.res) - 1, c1 = (int) Math.floor((maxX - g.ox) / g.res);
+        int r0 = (int) Math.floor((minY - g.oy) / g.res) - 1, r1 = (int) Math.floor((maxY - g.oy) / g.res);
+        int hits = 0;
+        for (int r = r0; r <= r1; r++) {
+            for (int c = c0; c <= c1; c++) {
+                boolean occupied = c < 0 || r < 0 || c >= g.w || r >= g.h || (requireKnownFree ? !g.free[r * g.w + c] : g.occupied[r * g.w + c]);
+                if (!occupied) continue;
+                double x = g.ox + (c + 0.5) * g.res, y = g.oy + (r + 0.5) * g.res;
+                if (!org.jeecg.modules.ros2.service.NavigationGeometry.cellIntersects(poly, x, y, g.res)) continue;
+                if (out != null) out.add(new double[]{x, y});
+                if (++hits >= max) return hits;
+            }
+        }
+        return hits;
     }
 
     /** 世界系圆内格子是否全部已知空闲。null = 空闲 */

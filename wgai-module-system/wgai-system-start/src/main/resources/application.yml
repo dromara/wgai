@@ -88,17 +88,19 @@ plc:
   obstacle:
     stop:
       # 车头前方净空小于该值就停；量的是**还能再往前开多少米**(打舵时是弧长)，不是离雷达的直线距离。
-      # 0 = 关闭该保护。前端「障碍停车距离」也能运行时改(/api/plc/obstacle-threshold)，改完立即生效、不持久化。
+      # 0 = 关闭雷达保护，自动导航需启用。整车预测沿弧长复用此值。前端「障碍停车距离」也能运行时改(/api/plc/obstacle-threshold)，改完立即生效、不持久化。
       # 0.35/0.5 现场都不够(车还没刹住)，实测 1.0 才留得出余量
       distance: 1.0
     # 舵角小于该值按直行处理(矩形走廊)，否则走圆弧扫掠判定
     straight-angle-deg: 1.0
     # 保险杠兜底：打舵时车头正前方这一段仍按直线矩形判，和圆弧扫掠取最小值。
-    # 圆弧几何依赖 wheelbase-m/rear-axle-x-m 这两个估算值，估偏了走廊会弯过头漏掉正前方的东西；
+    # 圆弧几何依赖 等效轴距和底盘中心位置，估偏了走廊会弯过头漏掉正前方的东西；
     # 这一段是不管舵角多大都不会漏的底线。0 = 关闭(不建议)
     bumper-guard-m: 2.0
-    # 走廊在车宽(左1.2+右0.9)基础上左右各再放宽多少米，覆盖定位误差和车体摆动
+    # 左右额外观察带。无法确认平行的障碍保留余量，实车扫掠命中始终参与判定。
     corridor-margin-m: 0.3
+    # 连续侧墙横向极差上限；小于等于此净空仍保留侧向保护。0 关闭平行墙识别。
+    parallel-wall-spread-m: 0.04
     # 走廊往前看多远。再远的东西交给 Nav2 自己绕，不参与急停判定
     corridor-range-m: 8.0
     # 同一距离档位里至少要有几个点才算真障碍。1~2 个飞点/雨雾回波就能把净空拉到 0.2m，
@@ -131,17 +133,20 @@ plc:
     # 一处配置三处用：自动导航舵角换算 / 打舵避障圆弧走廊 / Smac 最小转弯半径(MapController 写 yaml)
     # ⚠ 2.1 是按"后轮不转"估的保守值，现场标定后改
     wheelbase-m: 2.1
-    # 转向中心线在车体系的 x(负=雷达后方)，转弯圆心落在这条横线上。
-    # 只有前轮转向时是后轴(-2.80)；后轮辅助转向会让它往底盘中心(-1.75)挪。
-    # 同时是 Nav2 的 base_link 原点(launch 按 nav2 yaml 里的 agv_base_link 段发 body→base_link 静态 TF)
-    rear-axle-x-m: -2.80
+    # base_link 固定在实测底盘中心，body 坐标 (-2.45, +0.15)，与 Nav2 和旋转检查共用。
   # PLC 写入去重：PLC 经 PAD 同一个 WiFi 网关通信。速度/角度周期下发时值没变就不重复写，
   # 每 refresh-ms 保底刷新一次；值一变立刻写。急停/停车/切模式不受影响。0 = 每拍都写(回退)
   write:
     refresh-ms: 200
   steer:
-    # 自动导航舵角换算：1=运动学 atan(等效轴距×ω/v)；0=旧的 -ω×angular.scale(与车速无关，弯道外甩，仅回退用)
+    # 自动导航舵角换算：1=标定曲率或等效轴距模型；0=旧的 -ω×angular.scale(与车速无关，弯道外甩，仅回退用)
     mode: 1
+    # 2026-12-16 底盘参考点实测。关闭后使用 wheelbase-m。
+    calibrated: true
+    left25-m: 2.071
+    left45-m: 1.341
+    right25-m: 1.989
+    right45-m: 1.278
     # 起步/换向打舵：先写角度、速度 0、方向位 0，VW1208 转角反馈进入 ±此值才置方向位起步。
     # 舵轮转到位要时间，角度和前进一起下发时车轮没转过去车就走了
     ready-tol-deg: 1.0
@@ -162,6 +167,12 @@ plc:
   # Nav2 请求更低速度(接近目标点减速/避障)时仍然可以更慢，只是不会超过此值
   auto-nav:
     max-rpm: 500
+    turn-15-percent: 80
+    turn-25-percent: 60
+    turn-35-percent: 45
+    turn-45-percent: 30
+    shift-hold-ms: 600
+    shift-stop-rpm: 3
 
   # ── 自动导航倒车限制 ───────────────────────────────────────────────────
   # 雷达在车头，车尾后面基本是盲区，前向避障走廊管不到倒车 → 只能靠慢 + 短
@@ -202,8 +213,8 @@ plc:
     # 停车后等多久再判定：旋转判定要累积约 1s 点云扇区
     settle-ms: 1500
     # Nav2 失败后，较近一侧净空 < corridor-tight-m 时平移摆中(最多 corridor-shift-max-m)再重发一次
-    # 发目标后这么久没出路径就判定规划失败 → 取消 Nav2、诊断、侧移重试。要大于 Smac max_planning_time(10s)
-    plan-timeout-ms: 12000
+    # 发目标后这么久没出路径就判定规划失败 → 取消 Nav2、诊断、侧移重试。要大于 Smac max_planning_time(18s)
+    plan-timeout-ms: 22000
     corridor-shift: true
     corridor-tight-m: 0.4
     corridor-shift-max-m: 0.6
@@ -212,13 +223,7 @@ plc:
   # 车体 5.5m×2.1m，原地转一圈扫出的是一个圆，必须确认圆内无障碍物才允许转。
   # 判定逻辑见 RotationSafetyService，只做判定不下发旋转指令。
   rotate:
-    # 旋转中心(底盘 2.1×2.1 的中心)在雷达后方多少米。
-    # footprint 前0.5m/后5.0m，横向雷达不在中线上(左1.2m/右0.9m)，扫转半径取较大侧1.2m
-    # R = max(√((0.5+d)²+1.2²), √((5.0-d)²+1.2²))
-    #   d=1.75 → R=3.46m(底盘在车身正中，也是理论最小值)
-    #   d=0    → R=5.14m(按雷达原点算，最保守)
-    # ⚠ 现场实测确认，改错会导致净空判定偏乐观 → 直接撞车
-    center-offset-m: 1.75
+    # 旋转中心由实测底盘尺寸统一计算，不单独配置。
     # 扫转圆外再留的安全余量
     safety-margin-m: 0.5
     # 雷达安装高度(离地)。点云 z 靠它换算成离地高度，需现场实测
@@ -274,6 +279,8 @@ ros:
     startup-init:
       enabled: false
   navigation:
+    max-path-deviation-m: 0.35  # 偏离当前路径超过此值时普通停车，保留目标重新规划
+    wall-replan-attempts: 2    # 原地连续避障或纠偏重规划次数，恢复行驶一段距离后重新计数
     initial-refine-max-rounds: 12
     initial-refine-interval-ms: 750
     initial-refine-stable-m: 0.05
@@ -283,6 +290,12 @@ ros:
     localization-max-correction-m: 0.25     # 单次 map 修正上限，超出停止任务
     localization-max-correction-deg: 3.0    # 单次朝向修正上限，正常车体旋转由里程计扣除
   nav2:
+    # Native 5cm grid search and steering travel before progress checks
+    max-planning-time-s: 18.0
+    progress-allowance-s: 32.0
+    # 正常跟踪时，上次规划成功后同时满足间隔和底盘位移才重算。换目标、恢复除外。
+    replan-interval-s: 3.0
+    replan-distance-m: 0.25
     # global_costmap 车身外扩(m)。Smac 只判车身轮廓线压没压到障碍格，要硬性留余量只能把车身撑大。
     # 窄车位/窄通道进不去时往下调(0.05~0.10)，发目标前的车身预检查也用这个值。
     # ⚠ 调小后车离墙更近，现场确认定位精度够再调；不要调到 0
@@ -294,12 +307,12 @@ ros:
     # ── Smac 路径形状(改完走「重启 Java → 前端切一次地图 → 重启 ROS 栈」) ──
     # 倒车代价倍数。2.0 时点车后方的目标会规划成"往前开出去掉头绕一圈"；1.0 又会随手插倒车段、前后来回。1.5 折中
     # ⚠ 真倒车时还受 plc.reverse.max-distance-m(单段倒车上限，参数页可改)约束，车尾是雷达盲区
-    reverse-penalty: 1.5
+    reverse-penalty: 2.5
     # 左右换向代价。0 时路径左右交替成一截截小弯(平滑是关的，小弯会原样留下)。路径还是抖就往 2.0 调
-    change-penalty: 1.0
+    change-penalty: 2.0
     # 走弯路代价倍数(≥1)。越大越偏好直线，但过大时窄处宁可绕远也不肯拐
     non-straight-penalty: 1.3
-    # Smac 最小转弯半径 = plc.wheel.wheelbase-m / tan45° × 本系数。
+    # Smac 最小转弯半径 = 左右满舵半径较大值 × 本系数。
     # 按物理极限规划的话 RPP 跟踪时没有舵角余量纠偏，留 20%。拐不进窄弯可往 1.0 靠，弯道压线往上调
     # ⚠ 写进 nav2 yaml，要「重启 Java → 前端切一次地图 → 重启 ROS 栈」才生效
     turn-radius-factor: 1.2

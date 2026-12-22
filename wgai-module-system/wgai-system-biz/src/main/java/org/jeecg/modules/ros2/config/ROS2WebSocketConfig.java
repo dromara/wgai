@@ -20,9 +20,7 @@ public class ROS2WebSocketConfig {
      */
     @Bean
     public WebSocketClient ros2WebSocketClient() {
-        // 使用标准 JSR-356 WebSocket 实现
         StandardWebSocketClient client = new StandardWebSocketClient();
-
         // 配置 WebSocket 容器
         WebSocketContainer container = ContainerProvider.getWebSocketContainer();
 
@@ -32,8 +30,8 @@ public class ROS2WebSocketConfig {
 
         // 设置超时时间
         container.setDefaultMaxSessionIdleTimeout(0); // 0 = 无超时
-
-
+        client.setUserProperties(java.util.Collections.singletonMap(
+                "org.apache.tomcat.websocket.BLOCKING_SEND_TIMEOUT", 2000L));
         return client;
     }
 }

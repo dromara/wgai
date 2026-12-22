@@ -12,8 +12,7 @@ import javax.validation.constraints.NotNull;
 public class NavigationGoalDTO {
 
     /**
-     * 目标 X 坐标 —— **车头雷达**停车位置(和初始点位、车图标同一锚点)，车身从这里往后伸 5m。
-     * 后端(NavigationService)再换算成 Nav2 的 base_link。
+     * map 坐标系，/goal/center 使用底盘中心，旧 /goal 使用雷达位置。
      */
     @NotNull(message = "X坐标不能为空")
     private Double x;

@@ -6,6 +6,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import org.jeecg.modules.ros2.service.NavigationGeometry;
 import lombok.extern.slf4j.Slf4j;
 import lombok.var;
 import org.jeecg.modules.ros2.service.MappingGridService;
@@ -32,7 +33,7 @@ import java.util.function.Consumer;
  *
  * 消息流向：
  *   【订阅方向】ROS2 → rosbridge → 这里 → 前端WebSocket推送
- *     /amcl_pose                       → robot_pose      → 导航模式机器人位置
+ *     /amcl_pose + /Odometry           → robot_pose      → 导航模式地图系位姿
  *     /Odometry                        → robot_pose      → 建图模式机器人位置(navMode=false才推)
  *     /plan                            → path_update     → 前端绿色路径线
  *     /cmd_vel                         → cmd_vel_update  → 前端速度仪表盘
@@ -48,8 +49,7 @@ import java.util.function.Consumer;
  *     - 建图启动接口(自行实现)            → setNavMode(false)
  *
  * 为什么必须切换? /Odometry 是 odom 坐标系,/amcl_pose 是 map 坐标系。
- * 两者频率不同(50Hz vs 2Hz),如果都推 robot_pose,前端就会被 odom 帧覆盖,
- * 表现为 "AMCL 初始位姿设置无效 / 雷达位置和地图不匹配 / 位置不停跳变"。
+ * 导航显示使用同一 ROS 时间基准融合后的地图位姿；建图显示使用原始里程计。
  */
 @Slf4j
 public class ROS2WebSocketHandler extends TextWebSocketHandler {
@@ -97,7 +97,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
         this.navMode = navMode;
         if (changed) {
             log.info("🔄 [模式切换] → {}",
-                    navMode ? "导航模式 (位姿来源: /amcl_pose)"
+                    navMode ? "导航模式 (地图位姿: AMCL + FAST-LIO)"
                             : "建图模式 (位姿来源: /Odometry)");
         }
     }
@@ -117,7 +117,19 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
     /** 上一次已推送过的 (目标 uuid, status)，避免终态被反复重播时前端每 500ms 弹一次提示 */
     private String lastNavGoalUuid = "";
-    private int lastNavStatus = -1;
+    private volatile int lastNavStatus = -1;
+    private java.util.function.BooleanSupplier previewBusy = () -> false;
+    private java.util.function.Predicate<JsonObject> previewPlan = path -> false;
+
+    public void setPreviewFilters(java.util.function.BooleanSupplier busy, java.util.function.Predicate<JsonObject> plan) {
+        previewBusy = busy;
+        previewPlan = plan;
+    }
+
+    public boolean hasActiveNavigation() {
+        int status = lastNavStatus;
+        return status >= 1 && status <= 3;
+    }
 
     // ====================== 里程计位姿缓存 ======================
 
@@ -138,6 +150,25 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
     private final org.jeecg.modules.ros2.service.OdomPoseHistory odomHistory = new org.jeecg.modules.ros2.service.OdomPoseHistory();
     public double[] getOdomPoseAt(long stampNs) { return odomHistory.at(stampNs); }
     public java.util.Map<String,Object> getOdomTiming(long stampNs) { return odomHistory.describe(stampNs); }
+    public org.jeecg.modules.ros2.service.OdomPoseHistory.Sample getLatestStampedOdometry() { return odomHistory.latest(); }
+
+    private java.util.function.Supplier<java.util.Map<String, Object>> navigationDisplayPose;
+    private long lastNavigationPosePushNs;
+
+    public void setNavigationDisplayPose(java.util.function.Supplier<java.util.Map<String, Object>> supplier) {
+        navigationDisplayPose = supplier;
+    }
+
+    private void pushNavigationPose() {
+        long now = System.nanoTime();
+        if (navigationDisplayPose == null || lastNavigationPosePushNs != 0 && now - lastNavigationPosePushNs < 80_000_000L) return;
+        java.util.Map<String, Object> pose = navigationDisplayPose.get();
+        if (pose == null) return;
+        lastNavigationPosePushNs = now;
+        pose.put("linearVel", cachedLinearVel);
+        pose.put("angularVel", cachedAngularVel);
+        pushService.pushToAll("robot_pose", pose);
+    }
 
     /** 最近一次 /Odometry 位姿 [x, y, theta, 收到时刻ms]，没收到过返回 null。机动闭环(原地转/平移)靠它 */
     public double[] getOdomPose() {
@@ -157,6 +188,16 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
     /** 每收到一条 /plan 回调。ManeuverService 靠"发了目标多久没出路径"判断规划失败，不用等 BT 把恢复动作全跑完 */
     private volatile Runnable planListener;
+    private volatile NavigationGeometry.TrackingPath trackingPath;
+    private java.util.function.BiPredicate<Double, Double> velocityIntercept = (v, w) -> false;
+
+    public void setVelocityIntercept(java.util.function.BiPredicate<Double, Double> intercept) {
+        velocityIntercept = intercept;
+    }
+
+    public NavigationGeometry.TrackingPath getTrackingPath() {
+        return trackingPath;
+    }
 
     public void setPlanListener(Runnable l) {
         this.planListener = l;
@@ -226,7 +267,8 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
             // ★ service 调用响应:没有 topic/msg,必须在下面的判空 return 之前拦截,
             //   否则会被当成无效消息直接丢弃,导致 ROS2BridgeService 那边永远等不到响应。
-            if (json.has("op") && "service_response".equals(json.get("op").getAsString())) {
+            String operation = json.has("op") ? json.get("op").getAsString() : "";
+            if ("service_response".equals(operation) || "action_result".equals(operation)) {
                 if (onServiceResponseCallback != null) onServiceResponseCallback.accept(json);
                 return;
             }
@@ -248,17 +290,20 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
                     break;
                 case "/plan": //规划路线
-                    handleNavPlan(msg);
+                    if (!previewBusy.getAsBoolean() && !previewPlan.test(msg)) handleNavPlan(msg);
                     break;
                 case "/path": //规划路径
                     handlePath(msg);
+                    break;
+                case "/rosout":
+                    handleNavigationLog(msg);
                     break;
                 case "/navigate_to_pose/_action/status": //导航状态位姿
                     handleNavStatus(msg);
                     break;
                 case "/cmd_vel": //速度命令
                 case "/cmd_vel_smoothed":
-                    handleCmdVel(topic, msg);
+                    if (!previewBusy.getAsBoolean()) handleCmdVel(topic, msg);
                     break;
                 case "/map": //地图数据
                     handleMapUpdate(msg);
@@ -335,6 +380,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
                 ob.put("minDistance", clearance == Double.MAX_VALUE ? -1
                         : Math.round(clearance * 100.0) / 100.0);
                 ob.put("override",  hardwareService != null && hardwareService.isObstacleOverride());
+                ob.put("direction", obstacleGuardService.getHitDirection());
                 ob.put("threshold", hardwareService == null ? 0 : hardwareService.getObstacleStopDistance());
                 ob.put("steerAngleDeg", Math.round(steerDeg * 10.0) / 10.0);
                 // 判定逐帧做(拦停不能慢)，推前端只是显示，2Hz 足够；拦停状态变化时立刻推
@@ -443,10 +489,18 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
      *
      * 行为:
      *   - 始终缓存速度(供 amcl_pose 推送时附带)
-     *   - navMode=true(导航模式):  到此为止,不推 robot_pose
+     *   - navMode=true(导航模式): 按同一时基将里程计运动变换到地图系
      *   - navMode=false(建图模式): 推 robot_pose 用于建图实时显示
      */
+    private org.jeecg.modules.ros2.service.LocalizationTrace localizationTrace;
+
+    public void setLocalizationTrace(org.jeecg.modules.ros2.service.LocalizationTrace trace) {
+        this.localizationTrace = trace;
+    }
+
     private void handleOdometry(JsonObject msg) {
+        long receivedNs = System.nanoTime();
+        long receivedMs = System.currentTimeMillis();
         try {
             JsonObject poseWithCov = msg.getAsJsonObject("pose");
             if (poseWithCov == null) return;
@@ -459,10 +513,19 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             double posY = position.get("y").getAsDouble();
             double theta = quaternionToYaw(orientation);
             if (!org.jeecg.modules.ros2.service.NavigationGeometry.finitePose(new double[]{posX,posY,theta})) return;
+            long ns = 0;
+            String frame = null;
             if (msg.has("header") && msg.getAsJsonObject("header").has("stamp")) {
-                JsonObject stamp=msg.getAsJsonObject("header").getAsJsonObject("stamp");
-                long ns=stamp.get("sec").getAsLong()*1_000_000_000L+stamp.get("nanosec").getAsLong();
+                JsonObject header = msg.getAsJsonObject("header");
+                JsonObject stamp = header.getAsJsonObject("stamp");
+                ns = stamp.get("sec").getAsLong()*1_000_000_000L+stamp.get("nanosec").getAsLong();
                 odomHistory.add(ns,new double[]{posX,posY,theta});
+                if (header.has("frame_id") && header.get("frame_id").isJsonPrimitive()) {
+                    frame = header.get("frame_id").getAsString();
+                }
+            }
+            if (localizationTrace != null) {
+                localizationTrace.pose("fast-lio", receivedNs, receivedMs, ns, frame, posX, posY, theta, null);
             }
 
             // 0) 始终缓存位姿(旋转安全判定要用,必须在下面 navMode return 之前)
@@ -485,14 +548,17 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
                 cachedAngularVel = angularVel;
             }
 
-            // 2) ⭐ 导航模式: 不推位姿,让 /amcl_pose 独家推送 robot_pose
-            if (navMode) return;
+            if (navMode) {
+                pushNavigationPose();
+                return;
+            }
 
             // 3) 建图模式: 推送里程计位姿
             JSONObject poseData = new JSONObject();
             poseData.put("x",          posX);
             poseData.put("y",          posY);
             poseData.put("theta",      theta);
+            poseData.put("frame",      "camera_init");
             poseData.put("linearVel",  linearVel);
             poseData.put("angularVel", angularVel);
 
@@ -530,15 +596,8 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             // Use exactly the samples accepted by the backend; old/invalid frames must not move the blue footprint.
             if (onAmclPoseCallback != null && !onAmclPoseCallback.test(msg)) return;
             if (!Double.isFinite(posX) || !Double.isFinite(posY) || !Double.isFinite(theta)) return;
-            JSONObject poseData = new JSONObject();
-            poseData.put("x",          posX);
-            poseData.put("y",          posY);
-            poseData.put("theta",      theta);
-            poseData.put("linearVel",  cachedLinearVel);
-            poseData.put("angularVel", cachedAngularVel);
-
-            // 建图模式(navMode=false)下位姿由 /Odometry 推，和点云同一个坐标系；这里推了就会把它覆盖掉
-            if (navMode) pushService.pushToAll("robot_pose", poseData);
+            // 建图页仍只使用 camera_init 系。导航页使用与 HTTP 快照一致的地图位姿。
+            if (navMode) pushNavigationPose();
 
             // ★ 更新 ROS2BridgeService 位姿缓存，供 MapController 位姿自动保存使用
             //   （替代原来每5s fork ros2 topic echo 的 shell 命令）
@@ -554,6 +613,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
     // ======================== Nav2 路径 ========================
 
     private void handleNavPlan(JsonObject msg) {
+        long receivedNs = System.nanoTime();
         try {
             JsonArray poses = msg.getAsJsonArray("poses");
             if (poses == null || poses.size() == 0) {
@@ -562,20 +622,43 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             }
 
             int total = poses.size();
+            JsonObject header = msg.getAsJsonObject("header");
+            if (header == null || !header.has("frame_id") || !"map".equals(header.get("frame_id").getAsString())) {
+                throw new IllegalArgumentException("路径缺少 map 坐标系");
+            }
+            double[] xy = new double[2 * total];
+            double[] headings = new double[total];
+            for (int i = 0; i < total; i++) {
+                JsonObject pose = poses.get(i).getAsJsonObject().getAsJsonObject("pose");
+                JsonObject position = pose.getAsJsonObject("position");
+                headings[i] = pose.has("orientation") ? quaternionToYaw(pose.getAsJsonObject("orientation")) : Double.NaN;
+                xy[2*i] = position.get("x").getAsDouble();
+                xy[2*i+1] = position.get("y").getAsDouble();
+            }
+            trackingPath = new NavigationGeometry.TrackingPath(receivedNs, xy, headings);
             int step  = Math.max(1, total / 200);
 
             JSONArray posesArray = new JSONArray();
+            JSONArray basePoses = new JSONArray();
             for (int i = 0; i < total; i += step) {
-                posesArray.add(planPointAsRadar(poses.get(i).getAsJsonObject()));
+                addDisplayedPlanPoint(poses.get(i).getAsJsonObject(), posesArray, basePoses);
             }
 
             // 确保终点被包含
-            if (total > 1) {
-                posesArray.add(planPointAsRadar(poses.get(total - 1).getAsJsonObject()));
+            if ((total - 1) % step != 0) {
+                addDisplayedPlanPoint(poses.get(total - 1).getAsJsonObject(), posesArray, basePoses);
             }
 
             JSONObject pathData = new JSONObject();
             pathData.put("poses", posesArray);
+            pathData.put("basePoses", basePoses);
+            if (localizationTrace != null) {
+                java.util.Map<String, Object> plan = new java.util.LinkedHashMap<>();
+                plan.put("pointCount", total);
+                plan.put("header", msg.getAsJsonObject("header") == null ? null : msg.getAsJsonObject("header").toString());
+                plan.put("basePoses", basePoses);
+                localizationTrace.event("nav2-plan", plan);
+            }
             pushService.pushToAll("path_update", pathData);
             if (planListener != null) planListener.run();
 
@@ -586,9 +669,17 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    private void addDisplayedPlanPoint(JsonObject point, JSONArray radar, JSONArray base) {
+        JsonObject position = point.getAsJsonObject("pose").getAsJsonObject("position");
+        JSONObject center = new JSONObject();
+        center.put("x", position.get("x").getAsDouble());
+        center.put("y", position.get("y").getAsDouble());
+        base.add(center);
+        radar.add(planPointAsRadar(point));
+    }
+
     /**
-     * /plan 的点是 Nav2 base_link(转向中心，雷达后方约 2.8m)走的轨迹。前端的车图标和目标点都按雷达画，
-     * 直接画出来路径两头都比图标缩进一截车身，看着像"路径短了"。按每个点的朝向平移回雷达位置再推。
+     * 新页面直接使用 basePoses 中的底盘中心轨迹。保留 poses 的雷达坐标供旧客户端使用。
      */
     private JSONObject planPointAsRadar(JsonObject poseStamped) {
         JsonObject pose = poseStamped.getAsJsonObject("pose");
@@ -624,7 +715,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
             JSONObject pathData = new JSONObject();
             pathData.put("poses", posesArray);
-            pushService.pushToAll("path_update", pathData);
+            pushService.pushToAll("trajectory_update", pathData);
 
         } catch (Exception e) {
             log.warn("处理 /path 轨迹失败: {}", e.getMessage());
@@ -685,6 +776,12 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             statusData.put("navigating",navigating);
             statusData.put("reached",   reached);
             statusData.put("failed",    failed);
+            if (localizationTrace != null) {
+                java.util.Map<String, Object> event = new java.util.LinkedHashMap<>(statusData);
+                event.put("goalUuid", uuid);
+                event.put("rosStampNs", Long.toString(latestStamp));
+                localizationTrace.event("nav2-action", event);
+            }
             pushService.pushToAll("nav_status", statusData);
 
             if (status >= 4 && navTerminalListener != null) {
@@ -773,16 +870,48 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
             long now = System.currentTimeMillis();
             lastAnyCmdVelMs = now;
-            if ("/cmd_vel_smoothed".equals(topic)) {
-                lastSmoothedCmdVelMs = now;
+            boolean smoothed = "/cmd_vel_smoothed".equals(topic);
+            if (smoothed) lastSmoothedCmdVelMs = now;
+            if ((smoothed || now - lastSmoothedCmdVelMs > 500) && !velocityIntercept.test(linearX, angularZ)) {
                 hardwareService.sendVelocity(linearX, angularZ, true);
-            } else if (now - lastSmoothedCmdVelMs > 500) {
-                hardwareService.sendVelocity(linearX, angularZ, true);
+            }
+            if (localizationTrace != null) {
+                java.util.Map<String, Object> event = new java.util.LinkedHashMap<>(velData);
+                event.put("topic", topic);
+                localizationTrace.event("nav2-velocity-observed", event);
             }
 
         } catch (Exception e) {
             log.warn("处理 /cmd_vel 失败: {}", e.getMessage());
         }
+    }
+
+    private java.util.function.Consumer<String> plannerLog;
+
+    public void setPlannerLog(java.util.function.Consumer<String> listener) { plannerLog = listener; }
+    private java.util.function.Consumer<String> navigationWarning;
+    public void setNavigationWarning(java.util.function.Consumer<String> listener) { navigationWarning = listener; }
+
+    private void handleNavigationLog(JsonObject msg) {
+        if (!msg.has("name") || !msg.has("level") || !msg.has("msg")) return;
+        String name = msg.get("name").getAsString();
+        if (!name.matches("(?:.*[./])?(?:planner_server|controller_server|bt_navigator|amcl|global_costmap|local_costmap)(?:[./].*)?")) return;
+        int level = msg.get("level").getAsInt();
+        if (level < 30) return;
+        String message = msg.get("msg").getAsString();
+        if (navigationWarning != null && (name.contains("planner_server") || name.contains("controller_server"))) {
+            navigationWarning.accept(message);
+        }
+        if (plannerLog != null && (name.contains("planner_server") || name.contains("global_costmap"))) {
+            plannerLog.accept(message);
+        }
+        if (localizationTrace == null) return;
+        java.util.Map<String, Object> event = new java.util.LinkedHashMap<>();
+        event.put("logger", name);
+        event.put("level", level);
+        event.put("message", message.substring(0, Math.min(message.length(), 1000)));
+        event.put("rosStamp", msg.has("stamp") ? msg.get("stamp").toString() : null);
+        localizationTrace.event("nav2-rosout", event);
     }
 
     // ======================== 地图(SLAM Toolbox 兼容) ========================

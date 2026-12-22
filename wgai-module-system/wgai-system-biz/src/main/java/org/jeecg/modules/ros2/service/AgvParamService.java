@@ -69,6 +69,19 @@ public class AgvParamService {
                 "Nav2 要求更低速度(接近目标点减速/避障)时仍可以更慢，这里只是封顶。",
                 HW + "#autoNavMaxRpm"));
 
+        PARAMS.add(new ParamDef("plc.auto-nav.turn-15-percent", "转弯 5°～15°", "drive", "%", "int", 1, 100,
+                "按自动导航当前请求转速降速，取目标和反馈舵角较大值。", HW + "#turn15Percent"));
+        PARAMS.add(new ParamDef("plc.auto-nav.turn-25-percent", "转弯 15°～25°", "drive", "%", "int", 1, 100,
+                "超过 15° 生效，不高于上一档。", HW + "#turn25Percent"));
+        PARAMS.add(new ParamDef("plc.auto-nav.turn-35-percent", "转弯 25°～35°", "drive", "%", "int", 1, 100,
+                "超过 25° 生效，不高于上一档。", HW + "#turn35Percent"));
+        PARAMS.add(new ParamDef("plc.auto-nav.turn-45-percent", "转弯 35°～45°", "drive", "%", "int", 1, 100,
+                "超过 35° 生效，不高于上一档。", HW + "#turn45Percent"));
+        PARAMS.add(new ParamDef("plc.auto-nav.shift-hold-ms", "换向停稳等待", "drive", "ms", "int", 200, 5000,
+                "前后换向先撤销驱动，方向请求与电机停稳反馈须连续保持。", HW + "#shiftHoldMs"));
+        PARAMS.add(new ParamDef("plc.auto-nav.shift-stop-rpm", "换向停稳转速阈值", "drive", "r/min", "int", 0, 10,
+                "VW1206 电机反馈绝对值超过阈值或反馈缺失时禁止换向。", HW + "#shiftStopRpm"));
+
         PARAMS.add(new ParamDef("plc.wheel.rpm-scale", "车速标定系数", "drive", "", "double", 0.1, 100,
                 "VW1004 吃的不是\"轮子 r/min\"这个刻度。纯几何换算 |v|×60/(π×轮径) 现场实测慢一个数量级" +
                 "(linear=0.3m/s 算出 12，车几乎不走，×10 才对)。调车速改这个数，不要去改换算公式，" +
@@ -76,7 +89,7 @@ public class AgvParamService {
                 HW + "#rpmScale"));
 
         PARAMS.add(new ParamDef("plc.steer.mode", "自动导航舵角换算", "drive", "", "int", 0, 1,
-                "1 = 运动学(默认)：舵角 = atan(等效轴距 × ω / v)，车实际转弯半径和 Nav2 规划的一致。" +
+                "1 = 运动学(默认)：按左右实测曲率分段换算，关闭标定后用等效轴距。" +
                 "0 = 旧比例系数：舵角 = -ω × 角速度转舵角系数，与车速无关，0.3m/s 下弯道严重外甩，仅作现场回退。" +
                 "只影响自动导航和点位测试，手动遥控始终用比例系数。",
                 HW + "#steerMode"));
@@ -116,6 +129,8 @@ public class AgvParamService {
                 HW + "#controlLogIntervalMs"));
 
         // ══ 前向避障 (obstacle) ════════════════════════════════════════════════
+        PARAMS.add(new ParamDef("ros.navigation.obstacle-wait-s", "障碍消失后等待时间", "obstacle", "秒", "double", 0.1, 300,
+                "普通导航、固定轨迹和窄弯共用。停稳后须连续净空这么久才恢复，障碍再次出现重新计时。默认 5 秒。", MAN + "#obstacleWaitS"));
         PARAMS.add(new ParamDef("plc.obstacle.stop.distance", "障碍停车距离", "obstacle", "m", "double", 0, 10,
                 "车头前方净空小于该值就拦停自动导航。量的是**还能再往前开多少米**(打舵时是弧长)，" +
                 "不是离雷达的直线距离。0 = 关闭该保护。0.35/0.5 现场都不够(车还没刹住)，实测 1.0 才留得出余量。" +
@@ -127,7 +142,7 @@ public class AgvParamService {
                 OBS + "#corridorRangeM"));
 
         PARAMS.add(new ParamDef("plc.obstacle.corridor-margin-m", "走廊左右余量", "obstacle", "m", "double", 0, 2,
-                "走廊在车宽(雷达左 1.2m + 右 0.9m)基础上左右各再放宽多少米，覆盖定位误差和车体摆动。",
+                "车身左右的额外观察宽度。连续平行墙只在实车扫掠命中时拦停，突出物和无法确认的侧障碍保留余量。",
                 OBS + "#corridorMarginM"));
 
         PARAMS.add(new ParamDef("plc.obstacle.bumper-guard-m", "保险杠兜底距离", "obstacle", "m", "double", 0, 10,
@@ -137,7 +152,7 @@ public class AgvParamService {
                 OBS + "#bumperGuardM"));
 
         PARAMS.add(new ParamDef("plc.obstacle.straight-angle-deg", "直行判定舵角阈值", "obstacle", "°", "double", 0, 10,
-                "舵角小于该值按直行处理(矩形走廊)，否则走圆弧扫掠判定。太小的舵角转弯半径大到没意义，还会放大数值误差。",
+                "低于此角度保留完整直行走廊，达到阈值后保留近处保险杠检查。有转角时同时检查实际车头和车尾扫掠。",
                 OBS + "#straightAngleDeg"));
 
         PARAMS.add(new ParamDef("plc.obstacle.min-points", "成障最少点数", "obstacle", "个", "int", 1, 50,
@@ -155,12 +170,7 @@ public class AgvParamService {
                 HW + "#obstacleStaleMs"));
 
         // ══ 原地旋转安全判定 (rotate) ═══════════════════════════════════════════
-        PARAMS.add(new ParamDef("plc.rotate.center-offset-m", "旋转中心距雷达", "rotate", "m", "double", 0, 6,
-                "旋转中心(底盘 2.1×2.1 的中心)在雷达后方多少米。扫转半径 R = max(√((0.5+d)²+1.2²), √((5.0-d)²+1.2²))：" +
-                "d=1.75 → R=3.46m(底盘在车身正中，理论最小值)；d=0 → R=5.14m(按雷达原点算，最保守)。" +
-                "⚠ 现场实测确认，改错会导致净空判定偏乐观 → 直接撞车。",
-                ROT + "#centerOffsetM"));
-
+        // 底盘几何与外部静态 TF 必须同步，禁止单独热改旋转中心。
         PARAMS.add(new ParamDef("plc.rotate.safety-margin-m", "扫转圆安全余量", "rotate", "m", "double", 0, 3,
                 "扫转圆外再留多少米才允许转。",
                 ROT + "#safetyMarginM"));
@@ -210,19 +220,12 @@ public class AgvParamService {
                 "VD1212 每转脉冲数，位置反馈换算成米时用。现场未确认前仅供参考。",
                 HW + "#encoderCountsPerRev"));
 
-        PARAMS.add(new ParamDef("plc.wheel.wheelbase-m", "等效轴距", "chassis", "m", "double", 0.5, 10,
+        PARAMS.add(new ParamDef("plc.wheel.wheelbase-m", "等效轴距（关闭标定后生效）", "chassis", "m", "double", 0.5, 10,
                 "转弯半径 R = 等效轴距/tan(前轮舵角)。车是前轮转向+后轮辅助转向，这里不是机械轴距而是 轴距/(1+后轮反打比例)。" +
                 "标定：舵打满 45° 慢速走一圈，量转弯圆心到车身中线的垂直距离，就是这个数。" +
                 "同时用于：自动导航舵角换算、打舵避障圆弧走廊、Smac 最小转弯半径。" +
                 "⚠ 前两者立即生效；Smac 那份要「重启 Java → 前端切一次地图 → 重启 ROS 栈」才生效。",
                 OBS + "#wheelbaseM", HW + "#wheelbaseM"));
-
-        PARAMS.add(new ParamDef("plc.wheel.rear-axle-x-m", "转向中心线X坐标", "chassis", "m", "double", -10, 0,
-                "转弯圆心所在横线在车体系的 x(负 = 雷达后方)。只有前轮转向时是后轴(-2.80)，后轮辅助转向会让它往底盘中心(-1.75)挪。" +
-                "标定：舵打满走圈时，从转弯圆心向车身中线作垂线，垂足到雷达的纵向距离取负。" +
-                "同时是 Nav2 base_link 原点(导航目标点也按它换算)。" +
-                "⚠ 避障立即生效；Nav2 那份要「重启 Java → 前端切一次地图 → 重启 ROS 栈」才生效，两边不一致期间目标点会偏。",
-                OBS + "#rearAxleXM"));
 
         // ══ 机动 / 倒车 (maneuver) ═════════════════════════════════════════════
         PARAMS.add(new ParamDef("plc.reverse.max-rpm", "自动倒车限速", "maneuver", "r/min", "int", 1, 3000,
@@ -485,6 +488,7 @@ public class AgvParamService {
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException(d.name + "(" + d.key + ") 不是数字: " + raw);
         }
+        if (!Double.isFinite(v)) throw new IllegalArgumentException(d.name+"必须是有限数字");
         double c = Math.max(d.min, Math.min(d.max, v));
         if (c != v) {
             log.warn("[AGV参数] {} 填的是 {}, 超出 [{}, {}], 已钳位到 {}", d.key, v, d.min, d.max, c);

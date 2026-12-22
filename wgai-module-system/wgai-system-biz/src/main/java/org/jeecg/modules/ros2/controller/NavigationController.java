@@ -1,11 +1,17 @@
 package org.jeecg.modules.ros2.controller;
 
+import org.jeecg.modules.ros2.service.NavigationGeometry;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.jeecg.common.api.vo.Result;
 import org.jeecg.modules.ros2.model.NavigationGoalDTO;
+import org.jeecg.modules.ros2.service.ParkingRouteStore;
+import org.jeecg.modules.ros2.model.DemoRoute;
+import org.jeecg.modules.ros2.model.ParkingBay;
 import org.jeecg.modules.ros2.service.NavigationService;
+import org.jeecg.modules.ros2.service.LocalizationTrace;
+import org.jeecg.modules.ros2.service.ObstacleGuardService;
 import org.jeecg.modules.ros2.service.ROS2BridgeService;
 import org.jeecg.modules.ros2.service.RobotHardwareService;
 import org.jeecg.modules.ros2.service.WebSocketPushService;
@@ -17,8 +23,11 @@ import org.springframework.web.bind.annotation.*;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 导航控制器
@@ -59,12 +68,54 @@ public class NavigationController {
 
     /** 最近一次触发全局重定位的时间戳,0 表示未触发过 */
     private final AtomicLong lastGlobalLocalizationTime = new AtomicLong(0);
+    private final ReentrantLock localizationRequestLock = new ReentrantLock();
 
     @Autowired
     private NavigationService navigationService;
 
     @Autowired
     private ROS2BridgeService bridgeService;
+
+    @Autowired
+    private LocalizationTrace localizationTrace;
+
+    @Autowired
+    private ObstacleGuardService obstacleGuardService;
+
+    @PostMapping("/steering-calibration/start")
+    public Result<?> startSteeringCalibration(@RequestBody Map<String, Integer> request) {
+        if (maneuverService.isRunning()) return Result.error("请先结束自动导航，再开始手动转向采集");
+        if (!hardwareService.isPlcWritable() || !bridgeService.isConnected() || bridgeService.getOdomPose(1500) == null) {
+            return Result.error("PLC 或 FAST-LIO 里程计不可用");
+        }
+        Integer angleDeg = request.get("angleDeg");
+        if (angleDeg == null) return Result.error("请选择标定方向和角度");
+        try {
+            return Result.OK(localizationTrace.startCalibration(angleDeg,
+                    obstacleGuardService.getSteerCenterX(), obstacleGuardService.getSteerCenterY()));
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/steering-calibration/finish")
+    public Result<?> finishSteeringCalibration(@RequestBody Map<String, String> request) {
+        try {
+            return Result.OK(localizationTrace.finishCalibration(request.get("captureId")));
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/steering-calibration/cancel")
+    public Result<?> cancelSteeringCalibration(@RequestBody Map<String, String> request) {
+        try {
+            localizationTrace.cancelCalibration(request.get("captureId"));
+            return Result.OK("已取消转向采集");
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
+    }
 
     @Autowired
     private WebSocketPushService pushService;  // 注入 WebSocket 推送服务
@@ -74,6 +125,188 @@ public class NavigationController {
 
     @Autowired
     private org.jeecg.modules.ros2.service.ManeuverService maneuverService;
+
+    @GetMapping("/demo-route")
+    public Result<?> getDemoRoute(@RequestParam String mapName) {
+        try { return Result.OK(mapController.readDemoRoute(mapName)); }
+        catch (Exception e) { return Result.error("读取演示路线失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/demo-route")
+    public Result<?> saveDemoRoute(@RequestBody DemoRoute route) {
+        try {
+            mapController.saveDemoRoute(route);
+            return Result.OK("演示路线已保存", route);
+        } catch (Exception e) { return Result.error("保存演示路线失败：" + e.getMessage()); }
+    }
+
+    @GetMapping("/parking-route")
+    public Result<?> getParkingRoute(@RequestParam String mapName) {
+        try { return Result.OK(mapController.readParkingRoute(mapName)); }
+        catch (Exception e) { return Result.error("读取回库路线失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/parking-route")
+    public Result<?> saveParkingRoute(@RequestBody Map<String, String> request) {
+        try {
+            return Result.OK("回库路线已保存", mapController.saveParkingRoute(request.get("mapName"), request.get("routeId")));
+        } catch (Exception e) { return Result.error("保存回库路线失败：" + e.getMessage()); }
+    }
+
+    @GetMapping("/parking-route/custom")
+    public Result<?> getCustomParking(@RequestParam String mapName) {
+        try { return Result.OK(mapController.readCustomParking(mapName)); }
+        catch (Exception e) { return Result.error("读取自定义车位失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/parking-route/custom/recalculate")
+    public Result<?> recalculateParking(@RequestBody ParkingBay draft) {
+        try { return Result.OK(mapController.recalculateParking(draft)); }
+        catch (Exception e) { return Result.error("重新计算回库路线失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/parking-route/custom/check")
+    public Result<?> checkCustomParking(@RequestBody ParkingBay draft) {
+        try { return Result.OK(mapController.checkCustomParking(draft)); }
+        catch (Exception e) { return Result.error("检查倒车净空失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/passages/{operation}")
+    public Result<?> passage(@PathVariable("operation") String operation,
+            @RequestBody org.jeecg.modules.ros2.service.NarrowPassages.Request request) {
+        try {
+            if (("plan".equals(operation) || "begin".equals(operation)) && !canCheckNavigation())
+                return Result.error("请先完成定位检查");
+            return Result.OK(maneuverService.passage(operation,request));
+        } catch (Exception e) {
+            return Result.error("窄弯通行区："+e.getMessage());
+        }
+    }
+
+    @PostMapping("/parking-route/custom/approach")
+    public Result<?> previewReturn(@RequestBody ParkingBay draft) {
+        try {
+            if (!canCheckNavigation()) return Result.error("请先完成导航定位检查");
+            Map<String,Object> checked = mapController.checkCustomParking(draft);
+            if (Boolean.TRUE.equals(checked.get("clear"))) {
+                ParkingRouteStore.Route route = ParkingRouteStore.customRoute((ParkingBay)checked.get("bay"));
+                checked.put("approach", maneuverService.previewReturn(route.entry(),checked));
+                if (!draft.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新试算");
+            }
+            return Result.OK(checked);
+        } catch (Exception e) { return Result.error("回库试算失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/parking-route/custom")
+    public Result<?> saveCustomParking(@RequestBody ParkingBay draft) {
+        try { return Result.OK("自定义车位已保存", mapController.saveCustomParking(draft)); }
+        catch (Exception e) { return Result.error("保存自定义车位失败：" + e.getMessage()); }
+    }
+
+    @PostMapping("/parking-route/start")
+    public synchronized Result<?> startParkingRoute(@RequestBody Map<String, String> request) {
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
+        try {
+            if (!canCheckNavigation() || !bridgeService.isConnected()) {
+                return Result.error("请先连接 ROS 并完成定位检查");
+            }
+            String mode = request.get("mode");
+            boolean custom = "custom-return".equals(mode) || "custom-round-trip".equals(mode);
+            boolean roundTrip = "round-trip".equals(mode) || "custom-round-trip".equals(mode);
+            if (!roundTrip && !custom && !"return".equals(mode)) return Result.error("无效的回库执行方式");
+            synchronized (mapController) {
+                String mapName = request.get("mapName");
+                long id = maneuverService.startParkingRoute(
+                        custom ? mapController.readSavedCustomParkingRoute(mapName)
+                                : mapController.readSavedParkingRoundTrip(mapName), !roundTrip);
+                return Result.OK("回库任务已提交", java.util.Collections.singletonMap("missionId", id));
+            }
+        } catch (Exception e) { return Result.error("启动回库失败：" + e.getMessage()); }
+        finally { localizationRequestLock.unlock(); }
+    }
+
+    public static final class ParkingDemoRequest {
+        public String mapName;
+        public double[] destination;
+        public String previewRevision;
+        public boolean followPreview;
+        public String source;
+        public boolean confirmed;
+    }
+
+    @PostMapping("/parking-route/demo/preview")
+    public Result<?> previewParkingDemo(@RequestBody ParkingDemoRequest request) {
+        try {
+            if ("static".equals(request.source)) {
+                return Result.OK(mapController.previewParkingDemo(request.mapName, request.destination));
+            }
+            return Result.OK(mapController.previewNav2Demo(request.mapName, request.destination));
+        } catch (Exception e) {
+            return Result.error("路线预览失败：" + e.getMessage());
+        }
+    }
+
+    @PostMapping("/parking-route/demo")
+    public synchronized Result<?> startParkingDemo(@RequestBody ParkingDemoRequest request) {
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
+        try {
+            if (!canCheckNavigation() || !bridgeService.isConnected()) return Result.error("请先连接 ROS 并完成定位检查");
+            DemoRoute.validatePose(request.destination);
+            synchronized (mapController) {
+                if (!request.confirmed || request.previewRevision == null ||
+                        !mapController.matchesNav2Preview(request.previewRevision, request.mapName, request.destination)) {
+                    return Result.error("请先完成当前路线的 Nav2 预览并确认，地图、路线或终点变化后需重新预览");
+                }
+                long id = maneuverService.startParkingDemo(mapController.readSavedCustomParkingRoute(request.mapName),
+                        request.destination, request.followPreview ? mapController.confirmedPaths(request.previewRevision) : null);
+                return Result.OK("完整演示已提交", java.util.Collections.singletonMap("missionId", id));
+            }
+        } catch (Exception e) {
+            return Result.error("启动完整演示失败：" + e.getMessage());
+        } finally { localizationRequestLock.unlock(); }
+    }
+
+    @PostMapping("/demo-route/start")
+    public synchronized Result<?> startDemoRoute(@RequestBody Map<String, String> request) {
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
+        try {
+            if (!canCheckNavigation() || !bridgeService.isConnected()) {
+                return Result.error("请先连接 ROS 并完成定位检查");
+            }
+            synchronized (mapController) {
+                DemoRoute route = mapController.readDemoRoute(request.get("mapName"));
+                if (route == null) return Result.error("请先保存演示路线");
+                long missionId = maneuverService.startDemo(route);
+                return Result.OK("演示路线已提交", java.util.Collections.singletonMap("missionId", missionId));
+            }
+        } catch (Exception e) { return Result.error("启动演示路线失败：" + e.getMessage()); }
+        finally { localizationRequestLock.unlock(); }
+    }
+
+    @PostMapping("/demo-route/capture-parking")
+    public synchronized Result<?> captureDemoParking(@RequestBody Map<String, String> request) {
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
+        try {
+            if (!canCheckNavigation()) return Result.error("请先完成导航定位检查");
+            return Result.OK(maneuverService.captureDemoParking(request.get("mapName")));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Result.error("车位记录已中断");
+        } catch (Exception e) {
+            return Result.error("记录车位失败：" + e.getMessage());
+        } finally {
+            localizationRequestLock.unlock();
+        }
+    }
+
+    @PostMapping("/demo-route/check-parking")
+    public Result<?> checkDemoParking(@RequestBody DemoRoute request) {
+        try {
+            return Result.OK(maneuverService.checkDemoParking(request.mapName, request.parking));
+        } catch (Exception e) {
+            return Result.error("车位净空检查失败：" + e.getMessage());
+        }
+    }
 
     // ===================== 发送导航目标 =====================
 
@@ -91,6 +324,17 @@ public class NavigationController {
     @PostMapping("/goal")
     @ApiOperation("设置导航目标")
     public Result<?> setGoal(@Validated @RequestBody NavigationGoalDTO goal) {
+        return submitGoal(goal, false);
+    }
+
+    // Separate URL prevents an older server from interpreting a chassis target as a LiDAR target.
+    @PostMapping("/goal/center")
+    @ApiOperation("按底盘中心设置导航目标")
+    public Result<?> setCenterGoal(@Validated @RequestBody NavigationGoalDTO goal) {
+        return submitGoal(goal, true);
+    }
+
+    private Result<?> submitGoal(NavigationGoalDTO goal, boolean center) {
         // ⭐ Bug 2 fix: 全局重定位收敛保护(仅时间窗口, 不卡协方差 —— 协方差是否收敛只作为
         // /localization-ready 的提示信息, 不在这里硬拦截, 避免协方差因传感器噪声/未收敛
         // 长期高于阈值时把所有导航目标永久堵死)
@@ -114,8 +358,10 @@ public class NavigationController {
                 goal.getSideApproachM());
         // 起点预旋转 → Nav2 → 终点对位/失败侧移，全部在 ManeuverService 里异步编排
         try {
-            Map<String, Object> r = maneuverService.startMission(goal.getX(), goal.getY(), goal.getTheta(),
-                    goal.getSideApproachM(), Boolean.TRUE.equals(goal.getPrecise()));
+            boolean precise = Boolean.TRUE.equals(goal.getPrecise());
+            Map<String, Object> r = center
+                    ? maneuverService.startMission(goal.getX(), goal.getY(), goal.getTheta(), goal.getSideApproachM(), precise, true)
+                    : maneuverService.startMission(goal.getX(), goal.getY(), goal.getTheta(), goal.getSideApproachM(), precise);
             String note = (String) r.get("note");
             return Result.OK("导航目标已设置(朝向 " + Math.round(Math.toDegrees((Double) r.get("theta"))) + "°)"
                     + (note.isEmpty() ? "" : "，" + note), r);
@@ -245,20 +491,21 @@ public class NavigationController {
     @PostMapping("/global-localization")
     @ApiOperation("触发 AMCL 全局重定位")
     public synchronized Result<Void> triggerGlobalLocalization() {
-        if (refiningLocalization) return Result.error("初始定位检查仍在进行，请等待结束后再重定位");
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
         try {
+            if (maneuverService.isDemoRunning()) return Result.error("请先取消演示路线，再重定位");
+            if (refiningLocalization) return Result.error("初始定位检查仍在进行，请等待结束后再重定位");
             String cmd = "source " + ROS_BASH + " && source " + SETUP_BASH
-                    + " && ros2 service call /reinitialize_global_localization"
+                    + " && exec ros2 service call /reinitialize_global_localization"
                     + " std_srvs/srv/Empty '{}'";
             ProcessBuilder pb = new ProcessBuilder("bash", "-c", cmd);
             pb.redirectErrorStream(true);
+            pb.redirectOutput(new java.io.File("/dev/null"));
             Process p = pb.start();
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                while (r.readLine() != null) { /* drain */ }
-            }
-            boolean finished = p.waitFor(10, TimeUnit.SECONDS);
+            boolean finished;
+            try { finished = p.waitFor(10, TimeUnit.SECONDS); }
+            finally { if (p.isAlive()) p.destroyForcibly(); }
             if (!finished) {
-                p.destroyForcibly();
                 return Result.error("全局定位服务调用超时,请确认 Nav2 正在运行 "
                         + "(ros2 launch robot_full.launch.py 或 systemctl status robot-nav)");
             }
@@ -293,6 +540,8 @@ public class NavigationController {
         } catch (Exception e) {
             log.error("触发全局定位失败", e);
             return Result.error("调用失败: " + e.getMessage());
+        } finally {
+            localizationRequestLock.unlock();
         }
     }
 
@@ -305,7 +554,7 @@ public class NavigationController {
      */
     @PostMapping("/initial-pose")
     @ApiOperation("手动设置 AMCL 初始位姿")
-    public synchronized Result<Void> setInitialPose(@RequestBody Map<String, Double> body) {
+    public Result<Void> setInitialPose(@RequestBody Map<String, Double> body) {
         double x     = body.getOrDefault("x",     0.0);
         double y     = body.getOrDefault("y",     0.0);
         double theta = body.getOrDefault("theta", 0.0);
@@ -317,20 +566,52 @@ public class NavigationController {
         if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(theta)
                 || !Double.isFinite(xyStd) || !Double.isFinite(yawStdDeg))
             return Result.error("初始位姿参数必须是有限数值");
-        if (refiningLocalization) return Result.error("初始定位检查仍在进行，请勿重复设置");
-        if (maneuverService != null && maneuverService.isRunning()) return Result.error("请先取消当前导航任务，再校准初始位姿");
-        pushService.clearNavigationSnapshot();
-        bridgeService.setNavMode(true);
-        navigationService.sendInitialPose(x, y, theta, xyStd, Math.toRadians(yawStdDeg));
-        refineLocalization(x, y, theta, xyStd, yawStdDeg);
+        if (!localizationRequestLock.tryLock()) return Result.error("已有定位请求正在提交");
+        CompletableFuture<Result<Void>> dispatch = new CompletableFuture<>();
+        try {
+            if (refiningLocalization) return Result.error("初始位姿正在提交或匹配，请勿重复设置");
+            if (!bridgeService.isConnected()) return Result.error("ROS bridge 未连接，请先连接 ROS");
+            refiningLocalization = true;
+            try {
+                refineExecutor.execute(() -> dispatchInitialPose(x, y, theta, xyStd, yawStdDeg, dispatch));
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                refiningLocalization = false;
+                return Result.error("定位服务正在关闭");
+            }
+        } finally {
+            localizationRequestLock.unlock();
+        }
+        try {
+            return dispatch.get(2500, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            // Sending can have reached ROS even when the transport response is delayed.
+            return Result.error("初始位姿发送结果暂未确认，请查看定位状态，待本次处理结束后再重试");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Result.error("等待初始位姿发送结果时被中断，请查看定位状态");
+        } catch (java.util.concurrent.ExecutionException e) {
+            return Result.error("无法确认初始位姿发送结果");
+        }
+    }
 
-        // 初始位姿也会触发粒子重置,记录时间;因为是精确位置,等待时间设短一些
-        // 用 MIN_CONVERGENCE_MS / 3 近似(约 5 秒),通过更新 lastGlobalLocalizationTime
-        // 触发 setGoal 的保护逻辑(等待约 5 秒)
-        lastGlobalLocalizationTime.set(System.currentTimeMillis() - MIN_CONVERGENCE_MS * 2 / 3);
-
-        log.info("手动设置初始位姿: x={}, y={}, theta={}", x, y, theta);
-        return Result.OK("初始位姿已发送(x=" + x + ", y=" + y + ", theta=" + theta + ")");
+    private void dispatchInitialPose(double x, double y, double theta, double xyStd, double yawStdDeg,
+                                     CompletableFuture<Result<Void>> dispatch) {
+        try {
+            if (maneuverService != null && maneuverService.isRunning()) {
+                throw new IllegalStateException("请先取消当前导航任务，再校准初始位姿");
+            }
+            bridgeService.setNavMode(true);
+            navigationService.sendInitialPoseChecked(x, y, theta, xyStd, Math.toRadians(yawStdDeg));
+            lastGlobalLocalizationTime.set(System.currentTimeMillis() - MIN_CONVERGENCE_MS * 2 / 3);
+            pushService.clearNavigationSnapshot();
+            refineLocalization(x, y, theta, xyStd, yawStdDeg);
+            log.info("手动初始位姿已提交到 rosbridge: x={}, y={}, theta={}", x, y, theta);
+            dispatch.complete(Result.OK("初始位姿已发送，正在等待 AMCL 匹配"));
+        } catch (Exception e) {
+            refiningLocalization = false;
+            log.warn("[初始位姿发送] 失败", e);
+            dispatch.complete(Result.error("初始位姿发送失败或尚未确认：" + e.getMessage()));
+        }
     }
 
     private final java.util.concurrent.ExecutorService refineExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -352,11 +633,23 @@ public class NavigationController {
     @Value("${ros.navigation.initial-refine-stable-deg:1.0}")
     private double initialRefineStableDeg = 1.0;
 
+    private boolean stationaryForCorrection(double[] start, String map) {
+        double[] now = bridgeService.getOdomPose(500);
+        return NavigationGeometry.finitePose(start) && NavigationGeometry.finitePose(now)
+                && Math.hypot(now[0]-start[0], now[1]-start[1]) <= 0.02
+                && Math.abs(NavigationGeometry.wrap(now[2]-start[2])) <= Math.toRadians(0.5)
+                && map != null && map.equals(mapController.navigationMapName())
+                && bridgeService.isConnected() && bridgeService.isNavMode()
+                && hardwareService.getCurrentMode() == RobotHardwareService.DriveMode.STOP
+                && hardwareService.getLastRpm() == 0 && !hardwareService.isTestActive()
+                && !maneuverService.isRunning();
+    }
+
     /**
      * 设完初始位姿后，车不动也让 AMCL 用当前这帧激光反复匹配收敛。
      * AMCL 默认要车走过 update_min_d(0.25m)/转过 update_min_a 才更新滤波器，车静止时粒子一直停在人点的那个
      * (点不准的)位置 → 开出去才发现地图和实际偏很大。/request_nomotion_update 逼它不动也更新一次，
-     * 最多12次、间隔750ms，有连续新位姿且稳定时提前结束，禁止与导航同时运行。
+     * 默认每轮最多12次、间隔750ms，越界时最多再试一轮，有连续新位姿且稳定时提前结束，禁止与导航同时运行。
      */
     private void refineLocalization(double setX, double setY, double setTheta, double xyStd, double yawStdDeg) {
         final long id = refineSeq.incrementAndGet();
@@ -365,6 +658,8 @@ public class NavigationController {
         refiningLocalization = true;
         lastRefinementConverged = false;
         initialPoseMismatchMessage = null;
+        final double[] startOdom = bridgeService.getOdomPose(500);
+        final String startMap = mapController == null ? null : mapController.navigationMapName();
         final long initialSequence = bridgeService.getAmclSample().sequence;
         refineExecutor.submit(() -> {
             try {
@@ -372,8 +667,14 @@ public class NavigationController {
                 ROS2BridgeService.AmclSample previous = null;
                 long observed = initialSequence;
                 int stable = 0, fresh = 0, attempts = 0;
-                for (int i = 0; i < rounds && refineSeq.get() == id; i++) {
+                boolean retried = false, stationary = true;
+                int budget = rounds;
+                for (int i = 0; i < budget && refineSeq.get() == id; i++) {
                     attempts++;
+                    if (retried && !stationaryForCorrection(startOdom, startMap)) {
+                        stationary = false;
+                        break;
+                    }
                     bridgeService.callService("/request_nomotion_update", "std_srvs/srv/Empty",
                             new com.google.gson.JsonObject(), 1000);
                     Thread.sleep(Math.max(500, initialRefineIntervalMs));
@@ -381,6 +682,7 @@ public class NavigationController {
                     if (sample.sequence <= observed || sample.pose == null) continue;
                     observed = sample.sequence; fresh++;
                     previous=bridgeService.refreshAmclSample(previous);
+                    if (previous == null || previous.odomReference == null || sample.odomReference == null) stable = 0;
                     if (previous != null && previous.odomReference != null && sample.odomReference != null) {
                         double[] predicted = org.jeecg.modules.ros2.service.NavigationGeometry.predict(
                                 previous.pose, previous.odomReference, sample.odomReference);
@@ -391,32 +693,49 @@ public class NavigationController {
                     previous = sample;
                     double driftNow = Math.hypot(sample.pose[0]-setX, sample.pose[1]-setY);
                     double yawNow = Math.abs(Math.toDegrees(org.jeecg.modules.ros2.service.NavigationGeometry.wrap(sample.pose[2]-setTheta)));
-                    if (driftNow > Math.max(1.0, xyStd*2) || yawNow > Math.max(20, yawStdDeg*1.5)) break;
+                    if (driftNow > Math.max(1.0, xyStd*2) || yawNow > Math.max(20, yawStdDeg*1.5)) {
+                        initialPoseMismatchMessage = "初始定位偏差过大，尚未确认纠偏结果，请核对车位和朝向";
+                        if (retried || !stationaryForCorrection(startOdom, startMap)) break;
+                        // 以手动原点为中心缩小搜索范围，仅一次，不沿用错配位置和旧样本。
+                        retried = true;
+                        navigationService.sendInitialPoseChecked(setX, setY, setTheta,
+                                Math.max(0.1, Math.min(0.35, xyStd * 0.6)),
+                                Math.toRadians(Math.max(3, Math.min(10, yawStdDeg * 0.6))));
+                        pushService.pushToAll("localization_status", java.util.Collections.singletonMap("status", "correcting"));
+                        Thread.sleep(500);
+                        observed = bridgeService.getAmclSample().sequence;
+                        fresh = stable = 0;
+                        previous = null;
+                        budget = attempts + rounds;
+                        continue;
+                    }
                     if (stable >= 2 && bridgeService.isAmclConverged(CONVERGENCE_COV_THRESHOLD)) break;
                 }
                 if (refineSeq.get() != id) return;   // 又设了一次初始位姿，这轮作废
                 double cxx = bridgeService.getLastAmclCovXX(), cyy = bridgeService.getLastAmclCovYY();
-                double[] p = bridgeService.getLastAmclPose();
-                boolean ok = fresh >= 3 && stable >= 2 && bridgeService.isAmclConverged(CONVERGENCE_COV_THRESHOLD);
+                double[] p = previous == null ? null : previous.pose;
+                boolean ok = stationary && (!retried || stationaryForCorrection(startOdom, startMap)) && fresh >= 3 && stable >= 2 && bridgeService.isAmclConverged(CONVERGENCE_COV_THRESHOLD);
                 log.info("[定位修正] 原地匹配 {} 次完成: 位姿={} 协方差 xx={} yy={} {}", attempts,
                         p == null ? "无" : String.format("(%.2f, %.2f, %.0f°)", p[0], p[1], Math.toDegrees(p[2])),
                         String.format("%.3f", cxx), String.format("%.3f", cyy), ok ? "已收敛" : "未收敛");
                 // 收敛到哪了？跑得比给的不确定范围还远，多半是**匹配错了地方**(走廊/料堆这种局部长得都差不多)。
                 // 2026-09-16 现场：设好朝向后 AMCL 把车转了 90°、位置也挪了。宁可报出来让人重设，也别让它带着错位姿开车。
                 double drift = 0, yawDriftDeg = 0;
-                boolean suspicious = false;
+                boolean suspicious = retried && !ok;
                 if (p != null) {
                     drift = Math.hypot(p[0] - setX, p[1] - setY);
                     double dy = p[2] - setTheta;
                     while (dy >  Math.PI) dy -= 2 * Math.PI;
                     while (dy < -Math.PI) dy += 2 * Math.PI;
                     yawDriftDeg = Math.abs(Math.toDegrees(dy));
-                    suspicious = drift > Math.max(1.0, xyStd * 2) || yawDriftDeg > Math.max(20.0, yawStdDeg * 1.5);
+                    suspicious |= drift > Math.max(1.0, xyStd * 2) || yawDriftDeg > Math.max(20.0, yawStdDeg * 1.5);
                 }
                 java.util.Map<String, Object> d = new java.util.LinkedHashMap<>();
                 lastRefinementConverged = ok && !suspicious;
                 initialPoseMismatchMessage = suspicious
-                        ? String.format("初始定位疑似匹配错位置：相对设定位姿偏离%.2fm、朝向差%.1f°；请核对并重新设置初始位姿", drift, yawDriftDeg)
+                        ? (retried ? "自动纠偏未通过" : "初始定位偏差过大，未确认可静止纠偏")
+                            + (p == null ? "，未取得新位姿" : String.format("，偏移 %.2fm、朝向差 %.1f°", drift, yawDriftDeg))
+                            + "，请核对地图、车位和朝向后重新定位"
                         : null;
                 d.put("status", "refined");
                 d.put("converged", ok && !suspicious);
@@ -427,6 +746,7 @@ public class NavigationController {
                 d.put("requiresGoalCheck", true);
                 log.info("[定位修正结果] reason={} fresh={} stable={} covXX={} covYY={}",
                         reason, fresh, stable, cxx, cyy);
+                d.put("autoCorrected", retried && !suspicious);
                 d.put("attempts", attempts);
                 d.put("freshUpdates", fresh);
                 d.put("stableCorrections", stable);
@@ -434,15 +754,10 @@ public class NavigationController {
                 d.put("covYY", cyy);
                 d.put("driftM", drift);
                 d.put("yawDriftDeg", yawDriftDeg);
-                if (suspicious) {
-                    log.warn("[定位修正] ⚠ 收敛结果离设定值 {}m / {}°，超出给定的不确定范围，疑似匹配错位置",
-                            String.format("%.2f", drift), String.format("%.0f", yawDriftDeg));
-                }
-                d.put("message", suspicious
-                        ? String.format("⚠ 定位匹配到了离你设的位置 %.2fm、朝向差 %.0f° 的地方，很可能匹配错了。"
-                                + "请重新设置初始点位，位置误差选「±0.5m 较准」、朝向选「±15° 较准」；"
-                                + "若仍这样，多半是这一片环境长得太像，遥控车走 2~3m 再设一次", drift, yawDriftDeg)
-                        : ok ? "定位已收敛，可以发导航目标"
+                if (suspicious) log.warn("[定位修正] {}", initialPoseMismatchMessage);
+                d.put("message", suspicious ? initialPoseMismatchMessage
+                        : ok ? String.format("%s，位置修正 %.2fm、朝向修正 %.1f°，请核对蓝框",
+                                retried ? "自动纠偏已收敛" : "定位已收敛", drift, yawDriftDeg)
                         : String.format("初始收敛未确认：新更新%d次、连续稳定%d次，covXX=%.3f、covYY=%.3f；发送导航目标时会重新检查最新定位", fresh, stable, cxx, cyy));
                 pushService.pushToAll("localization_status", d);
             } catch (Exception e) {
@@ -450,7 +765,7 @@ public class NavigationController {
                 java.util.Map<String,Object> failure = new java.util.LinkedHashMap<>();
                 failure.put("status", "refined"); failure.put("converged", false);
                 failure.put("reason", "refinement_error"); failure.put("requiresGoalCheck", true);
-                failure.put("message", "初始收敛请求失败；发送导航目标时会重新检查最新定位: " + e.getMessage());
+                failure.put("message", initialPoseMismatchMessage != null ? initialPoseMismatchMessage : "初始收敛请求失败；发送导航目标时会重新检查最新定位: " + e.getMessage());
                 pushService.pushToAll("localization_status", failure);
             }
             finally { if (refineSeq.get() == id) refiningLocalization = false; }
@@ -483,24 +798,52 @@ public class NavigationController {
     @Autowired
     private MapController mapController;
 
+    @GetMapping("/localization-trace")
+    @ApiOperation("读取最近一次定位异常停车的 PLC、FAST-LIO 和 AMCL 时间线")
+    public Result<Map<String, Object>> getLocalizationTrace(@RequestParam(defaultValue = "false") boolean live) {
+        return Result.OK(localizationTrace.snapshot(live));
+    }
+
+    @Autowired
+    private org.jeecg.modules.ros2.service.FastLioCapture fastLioCapture;
+
+    @PostMapping("/navigation-capture/start")
+    public Result<Map<String, Object>> startNavigationCapture(@RequestBody(required=false) Map<String,String> request) {
+        try {
+            Map<String, Object> context = new java.util.LinkedHashMap<>();
+            context.put("mapName", mapController.navigationMapName());
+            context.put("rosConnected", bridgeService.isConnected());
+            context.put("localizationTiming", bridgeService.localizationTiming(null));
+            context.put("globalFootprintPaddingM", mapController.getGlobalFootprintPadding());
+            context.put("geometry", mapController.navigationGeometrySnapshot());
+            Map<String,Object> state = localizationTrace.startNavigationCapture(context);
+            if (request != null && "1".equals(request.get("combined"))) fastLioCapture.start(state);
+            return Result.OK(state);
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
+    @PostMapping("/navigation-capture/finish")
+    public Result<Map<String, Object>> finishNavigationCapture(@RequestBody Map<String, String> request) {
+        try {
+            Map<String,Object> nav = localizationTrace.finishNavigationCapture(request.get("captureId"));
+            return Result.OK("1".equals(request.get("combined")) ? fastLioCapture.finish(nav) : nav);
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
     @GetMapping("/runtime-state")
     @ApiOperation("只读恢复导航页面的当前地图、位姿和任务状态")
     public Result<Map<String, Object>> runtimeState() {
         Map<String, Object> state = pushService.navigationSnapshot();
+        state.put("localizationTrace", localizationTrace.status());
         state.put("mapName", mapController.navigationMapName());
         state.put("rosConnected", bridgeService.isConnected());
         state.put("localizationTiming",bridgeService.localizationTiming(null));
-        ROS2BridgeService.AmclSample sample = bridgeService.getAmclSample();
-        if (sample != null && sample.pose != null) {
-            double[] estimated = bridgeService.getEstimatedMapPose();
-            double[] pose = estimated != null ? estimated : sample.pose;
-            Map<String, Object> p = new java.util.LinkedHashMap<>();
-            p.put("x", pose[0]); p.put("y", pose[1]); p.put("theta", pose[2]);
-            p.put("source", estimated != null ? "AMCL+里程计" : "AMCL缓存");
-            p.put("receivedAtMs", sample.receivedAtMs);
-            p.put("ageMs", Math.max(0, System.currentTimeMillis() - sample.receivedAtMs));
-            state.put("pose", p);
-        }
+        Map<String, Object> pose = bridgeService.getNavigationDisplayPose();
+        if (pose != null) state.put("pose", pose);
         state.put("localization", isLocalizationReady().getResult());
         return Result.OK(state);
     }
@@ -595,7 +938,7 @@ public class NavigationController {
     public Result<Void> emergencyStop() {
         hardwareService.emergencyStop();
         maneuverService.abort("急停");
-        navigationService.cancelNavigation();  // 同步停 Nav2
+        if (bridgeService.isConnected()) navigationService.cancelNavigation();
         return Result.OK("🛑 紧急停车已执行");
     }
 
@@ -606,6 +949,10 @@ public class NavigationController {
     @PostMapping("/emergency-stop/clear")
     @ApiOperation("解除 Java 侧急停锁")
     public Result<Void> clearEmergencyStop() {
+        if (bridgeService.hasOutstandingParkingPath()) {
+            bridgeService.cancelParkingPath();
+            return Result.error("固定轨迹还未确认停止，急停锁保持");
+        }
         hardwareService.clearEmergencyStopLock();
         return Result.OK("Java 侧急停锁已解除");
     }

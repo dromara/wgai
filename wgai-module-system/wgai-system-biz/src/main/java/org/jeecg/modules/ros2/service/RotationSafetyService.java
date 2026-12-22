@@ -19,14 +19,8 @@ import java.util.Map;
  *
  * ─── 扫转半径怎么算 ───────────────────────────────────────────────────────
  * footprint 以雷达安装点(= body 系原点, fast_lio 惯例)为原点:
- *   前端 +0.55m / 后端 -5.20m / 左 +1.20m / 右 -0.85m  (与 MapController.FP_* 一致)
- * 雷达横向不在车身中线上，左右不对称；扫转半径取到最远角点，所以横向按较大的一侧(1.2m)算。
- * 旋转中心在雷达后方 centerOffsetM 处(底盘 2.1×2.1 的中心)，于是:
- *
- *   R = max( √((前端+offset)² + 1.2²),  √((后端-offset)² + 1.2²) )
- *
- * offset=1.75m(底盘在车身正中)时 R = 3.46m，即需要约 6.9m 直径的净空圆。
- * 注意 offset 偏离车身中点越远，R 越大 —— 该值必须现场实测后写进 application.yml。
+ *   前端 +0.50m / 后端 -5.00m / 左 +1.20m / 右 -0.90m（与导航规划和车身避障共用）
+ * 旋转中心与 Nav2 base_link 共用底盘中心。扫转半径取四角距该中心的最大值。
  *
  * ─── 数据来源与关键约束 ───────────────────────────────────────────────────
  * 用 /cloud_registered(fast_lio 配准点云，坐标在 camera_init 世界系)，配合
@@ -50,23 +44,6 @@ import java.util.Map;
 @Service
 public class RotationSafetyService {
 
-    // ======================== 车体 footprint(与 MapController.FP_* 保持一致) ========================
-
-    /** 车体前端距雷达(body 原点)。2026-09-18 卷尺复测 0.55(原估 0.5) */
-    private static final double FOOTPRINT_FRONT_M = 0.55;
-    /**
-     * 车体后端距雷达(body 原点)，取正值参与计算。
-     * ⚠ 2026-09-18 卷尺复测 5.20，原值 5.0 少算了 20cm ——
-     *   扫转半径随之从 3.46m 涨到 3.65m，旋转所需净空直径 7.93m → 8.31m。
-     *   少算的那一档正是"判定偏乐观 → 放行了其实转不过去的地方"。
-     */
-    private static final double FOOTPRINT_BACK_M  = 5.20;
-    /**
-     * 车体横向距雷达的**较大**一侧(左 1.20m，右 0.85m —— 雷达不在车身中线上)。
-     * 扫转半径取最远角点，所以只需要较大的那一侧。
-     */
-    private static final double FOOTPRINT_HALF_W_M = 1.20;
-
     /** 方位角扇区数，1°/扇区 */
     private static final int BIN_COUNT = 360;
 
@@ -75,14 +52,6 @@ public class RotationSafetyService {
     // 下面这批 @Value 字段全部 volatile：AgvParamService 会在运行时(HTTP 线程)按
     // tab_ros_python.agv_param 的内容反射改写它们，而读取发生在点云回调线程。不加 volatile
     // 就可能出现"页面显示已生效、判定用的还是旧值"。加参数时记得一并加。
-
-    /**
-     * 旋转中心(底盘 2.1×2.1 的中心)在雷达**后方**多少米。
-     * 默认 0 = 按雷达原点算(R=5.14m)，是最保守的取值:
-     * 只会"该转的时候不让转"，不会"不该转的时候放行"。现场实测后必须改成真实值。
-     */
-    @Value("${plc.rotate.center-offset-m:0.0}")
-    private volatile double centerOffsetM;
 
     /** 扫转圆外再留的安全余量 */
     @Value("${plc.rotate.safety-margin-m:0.5}")
@@ -135,14 +104,14 @@ public class RotationSafetyService {
 
     /** 原地旋转扫出的圆半径(车体最远角点到旋转中心的距离) */
     public double getSweptRadiusM() {
-        double front = Math.hypot(FOOTPRINT_FRONT_M + centerOffsetM, FOOTPRINT_HALF_W_M);
-        double rear  = Math.hypot(FOOTPRINT_BACK_M  - centerOffsetM, FOOTPRINT_HALF_W_M);
-        return Math.max(front, rear);
+        double halfWidth = (ObstacleGuardService.FOOTPRINT_LEFT_M + ObstacleGuardService.FOOTPRINT_RIGHT_M) / 2;
+        double front = ObstacleGuardService.FOOTPRINT_FRONT_M - ObstacleGuardService.CHASSIS_X;
+        double rear = ObstacleGuardService.CHASSIS_X - ObstacleGuardService.FOOTPRINT_BACK_M;
+        return Math.hypot(Math.max(front, rear), halfWidth);
     }
 
-    /** 允许旋转所需的净空半径 = 扫转半径 + 安全余量 */
-    /** 旋转中心在雷达后方多少米 */
-    public double getCenterOffsetM() { return centerOffsetM; }
+    public double getCenterOffsetM() { return -ObstacleGuardService.CHASSIS_X; }
+    public double getCenterLeftM() { return ObstacleGuardService.CHASSIS_Y; }
 
     public double getRequiredRadiusM() {
         return getSweptRadiusM() + safetyMarginM;
@@ -214,8 +183,8 @@ public class RotationSafetyService {
                 double by = -dx * sin + dy * cos;
 
                 // 车体系 → 以旋转中心为原点(旋转中心在雷达后方 centerOffsetM 处)
-                double rx = bx + centerOffsetM;
-                double ry = by;
+                double rx = bx + getCenterOffsetM();
+                double ry = by - getCenterLeftM();
                 double dist = Math.sqrt(rx * rx + ry * ry);
 
                 int bin = (int) Math.floor(Math.toDegrees(Math.atan2(ry, rx)));
@@ -301,6 +270,7 @@ public class RotationSafetyService {
         }
 
         Map<String, Object> r = new LinkedHashMap<>();
+        r.put("obstructed", dataOk && cloudAge>=0 && cloudAge<=cloudWindowMs*3 && !clearance);
         r.put("canRotate",       clearance);
         r.put("sweptRadiusM",    round2(getSweptRadiusM()));
         r.put("requiredRadiusM", round2(required));
@@ -309,7 +279,8 @@ public class RotationSafetyService {
         r.put("coverage",        round2(coverage));
         r.put("freshBins",       freshBins);
         r.put("cloudAgeMs",      cloudAge);
-        r.put("centerOffsetM",   centerOffsetM);
+        r.put("centerOffsetM",   getCenterOffsetM());
+        r.put("centerLeftM",     getCenterLeftM());
         r.put("safetyMarginM",   safetyMarginM);
         r.put("message",         message);
         return r;

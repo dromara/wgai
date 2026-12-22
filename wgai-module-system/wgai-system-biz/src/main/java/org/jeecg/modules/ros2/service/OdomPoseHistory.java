@@ -3,10 +3,14 @@ import java.util.ArrayDeque;
 /** Bounded ROS-time history. Do not pair delayed AMCL with arrival-time odometry. */
 public final class OdomPoseHistory {
     private final ArrayDeque<Sample> samples = new ArrayDeque<>();
-    private static final class Sample {
-        final long stamp; final double[] pose; final long receivedAtMs;
+    public static final class Sample {
+        public final long stamp;
+        private final double[] pose;
+        public final long receivedAtMs;
         Sample(long stamp, double[] pose) { this.stamp=stamp; this.pose=pose.clone(); this.receivedAtMs=System.currentTimeMillis(); }
+        public double[] copyPose() { return pose.clone(); }
     }
+    public synchronized Sample latest() { return samples.peekLast(); }
     public synchronized void add(long stamp, double[] pose) {
         if (stamp<=0 || !NavigationGeometry.finitePose(pose)) return;
         if (!samples.isEmpty() && stamp<=samples.getLast().stamp) return;
