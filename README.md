@@ -42,8 +42,8 @@
 <table>
   <thead>
     <tr>
-      <th width="50%" align="center">Infistar · 无限星河</th>
-      <th width="50%" align="center">OARS · AI 低代码平台</th>
+      <th width="50%" align="center">WGAI x Infistar · 无限星河</th>
+      <th width="50%" align="center">WGAI x OARS · AI 低代码平台</th>
     </tr>
   </thead>
   <tbody>
@@ -56,7 +56,7 @@
       </td>
     </tr>
     <tr>
-      <td align="center"><sub>多模型 AI API 服务</sub><br><a href="https://www.infistar.cc/register?aff=WGAI&ref_source=link"><strong>WGAI 专属入口 · 立即注册 →</strong></a></td>
+      <td align="center"><sub>多模型 AI API 服务</sub><br><a href="https://www.infistar.cc/register?aff=WGAI&ref_source=link"><strong>WGAI 专属入口 · 注册直接送 ¥5 →</strong></a></td>
       <td align="center"><sub>低代码开发与 AI 智能体</sub><br><a href="https://www.oarsai.com?from=wgai"><strong>访问合作伙伴官网 →</strong></a></td>
     </tr>
   </tbody>
