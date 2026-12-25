@@ -63,7 +63,7 @@
 </table>
 
 <p align="center">
-  <strong>商务合作 / 广告位招募</strong> · <a href="mailto:1552138571@qq.com">1552138571@qq.com</a>
+  <strong>商务合作 / 广告位招募 / 欢迎AI厂商·算力硬件设备等</strong> · <a href="mailto:1552138571@qq.com">1552138571@qq.com</a>
 </p>
 
 ---
