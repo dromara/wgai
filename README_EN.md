@@ -30,19 +30,32 @@
 
 ## 🤝 Business Cooperation
 
-[![Infistar · AI Model Services](wg/Infistar.png)](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
+<table>
+  <thead>
+    <tr>
+      <th width="50%" align="center">Infistar · AI Model Services</th>
+      <th width="50%" align="center">OARS · AI Low-Code Platform</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td width="50%" align="center" valign="middle">
+        <a href="https://www.infistar.cc/register?aff=WGAI&ref_source=link"><img src="wg/Infistar.png" alt="Infistar AI Model Services" width="400"></a>
+      </td>
+      <td width="50%" align="center" valign="middle">
+        <a href="https://www.oarsai.com?from=wgai"><img src="https://www.oarsai.com/assets/ad-banner-tags.webp" alt="OARS AI Low-Code" width="400"></a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center"><sub>Multi-model AI API services</sub><br><a href="https://www.infistar.cc/register?aff=WGAI&ref_source=link"><strong>WGAI Exclusive Link · Register Now →</strong></a></td>
+      <td align="center"><sub>Low-code development and AI agents</sub><br><a href="https://www.oarsai.com?from=wgai"><strong>Visit Partner Website →</strong></a></td>
+    </tr>
+  </tbody>
+</table>
 
-**Infistar** | [WGAI Exclusive Referral Link · Register Now](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
-
-[![OARS · AI Agent Behaviors](https://www.oarsai.com/assets/ad-banner-tags.webp)](https://www.oarsai.com?from=wgai)
-
-**OARS** | [Visit Partner Website](https://www.oarsai.com?from=wgai)
-
-> 📢 **Advertising Opportunities · Business Partnerships**
->
-> We welcome cooperation from AI ecosystem partners, hardware manufacturers, and computing power service providers.
->
-> **Contact:** [1552138571@qq.com](mailto:1552138571@qq.com)
+<p align="center">
+  <strong>Partnerships / Advertising Opportunities</strong> · <a href="mailto:1552138571@qq.com">1552138571@qq.com</a>
+</p>
 
 ---
 
