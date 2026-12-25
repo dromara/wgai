@@ -37,18 +37,21 @@
 
 ---
 
-## 📢 商务合作
+## 🤝 商务合作
 
-<table border="0" cellpadding="0" cellspacing="0" width="100%">
-<tr>
-<td width="50%">
-<a href="https://www.oarsai.com?from=wgai" target="_blank" rel="sponsored noopener"><img src="https://www.oarsai.com/assets/ad-banner-tags.webp" srcset="https://www.oarsai.com/assets/ad-banner-tags.webp 1x, https://www.oarsai.com/assets/ad-banner-tags@2x.webp 2x" width="100%" height="100" alt="OARS — 低代码为基，AI 助力个性化扩展，定制为王" decoding="async" style="display:block;width:100%;height:100px;object-fit:cover;" /></a>
-</td>
-<td width="50%" align="center" style="background:#f8f8f8;height:100px;">
-📣 <strong>广告位招租 · 虚位以待</strong><br><small>欢迎 AI 生态 · 硬件厂商 · 算力服务商</small><br><code>1552138571@qq.com</code>
-</td>
-</tr>
-</table>
+[![Infistar · AI 模型服务](wg/Infistar.png)](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
+
+**Infistar**｜[WGAI 专属推广链接 · 立即注册](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
+
+[![OARS · AI 智能体行为](https://www.oarsai.com/assets/ad-banner-tags.webp)](https://www.oarsai.com?from=wgai)
+
+**OARS**｜[访问合作伙伴官网](https://www.oarsai.com?from=wgai)
+
+> 📢 **广告位招募中 · 商务合作**
+>
+> 欢迎 AI 生态伙伴、硬件厂商及算力服务商洽谈合作。
+>
+> **合作联系：** [1552138571@qq.com](mailto:1552138571@qq.com)
 
 ## ❓常见景问题文档(持续更新ing...)
 ><a href="https://www.yuque.com/oxygen-bw8y8/eda0sn/xrii46vitqfz74h2?singleDoc#"> 《WGAI使用说明与常见问题（图解版本）》</a>

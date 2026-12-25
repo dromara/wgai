@@ -28,10 +28,21 @@
 * **Architectural Advantage**: Training and inference are completely separated, effectively avoiding excessive Memory and GPU consumption. Supports autonomous offline deployment.
 * **Core Features**: Online annotation & training, edge video analysis (16-64 channels real-time), and full-stack server support for Voice/OCR/ChatGPT/Digital Human.
 
-## 📢 Business Cooperation
-> **【Advertisement Slots Available】**
+## 🤝 Business Cooperation
+
+[![Infistar · AI Model Services](wg/Infistar.png)](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
+
+**Infistar** | [WGAI Exclusive Referral Link · Register Now](https://www.infistar.cc/register?aff=WGAI&ref_source=link)
+
+[![OARS · AI Agent Behaviors](https://www.oarsai.com/assets/ad-banner-tags.webp)](https://www.oarsai.com?from=wgai)
+
+**OARS** | [Visit Partner Website](https://www.oarsai.com?from=wgai)
+
+> 📢 **Advertising Opportunities · Business Partnerships**
+>
 > We welcome cooperation from AI ecosystem partners, hardware manufacturers, and computing power service providers.
-> **Contact:** Email: 1552138571@qq.com
+>
+> **Contact:** [1552138571@qq.com](mailto:1552138571@qq.com)
 
 ---
 
