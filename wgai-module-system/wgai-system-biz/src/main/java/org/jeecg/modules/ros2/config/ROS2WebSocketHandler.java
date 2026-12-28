@@ -145,6 +145,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
     private volatile long    lastObstaclePushMs = 0L;
     private volatile long    lastCloudPushMs = 0L;
     private volatile boolean lastObstacleOverridePushed = false;
+    private volatile String cachedOdomFrame;
     private volatile long   cachedOdomMs    = 0L;
 
     private final org.jeecg.modules.ros2.service.OdomPoseHistory odomHistory = new org.jeecg.modules.ros2.service.OdomPoseHistory();
@@ -368,12 +369,29 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
                 // 2026-09 现场:走廊固定朝正前方时,右打舵会一路开到右侧蹭上才停。
                 // 有转角反馈就用反馈：舵轮转动途中车按实际角度走，按实发值画走廊会弯错
                 double steerDeg = hardwareService == null ? 0 : hardwareService.getSteerAngleForGuardDeg();
+                long motionNs=System.nanoTime(), motionEpoch=System.currentTimeMillis();
+                long odomAt=cachedOdomMs;
+                double ox=cachedOdomX,oy=cachedOdomY,oh=cachedOdomTheta;
+                java.util.Map<String,Object> motion=localizationTrace==null?null:localizationTrace.beginMotionSample(motionNs);
                 double clearance = obstacleGuardService.updateFromCloud(
                         rawData, pointStep, totalPoints,
                         xOffset, yOffset, zOffset,
-                        cachedOdomX, cachedOdomY, cachedOdomTheta, steerDeg);
+                        ox, oy, oh, steerDeg, motion);
                 if (hardwareService != null) {
                     hardwareService.updateObstacleDistance(clearance);
+                }
+                if(motion!=null) {
+                    try {
+                        motion.put("frame",cachedOdomFrame);
+                        if(msg.has("header") && msg.get("header").isJsonObject()) {
+                            JsonObject h=msg.getAsJsonObject("header");
+                            if(h.has("frame_id") && h.get("frame_id").isJsonPrimitive()) motion.put("cloudFrame",h.get("frame_id").getAsString());
+                            if(h.has("stamp")) motion.put("cloudStamp",h.get("stamp").toString());
+                        }
+                        localizationTrace.motionSample(motion,motionNs,motionEpoch,odomAt,ox,oy,oh,steerDeg,obstacleGuardService,hardwareService);
+                    } catch(RuntimeException ex) {
+                        log.debug("Navigation sample skipped",ex);
+                    }
                 }
                 JSONObject ob = new JSONObject();
                 // 走廊内没东西时前端显示 -1(= 无障碍),不要推 MAX_VALUE 过去
@@ -529,6 +547,7 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             }
 
             // 0) 始终缓存位姿(旋转安全判定要用,必须在下面 navMode return 之前)
+            cachedOdomFrame = frame;
             cachedOdomX     = posX;
             cachedOdomY     = posY;
             cachedOdomTheta = theta;

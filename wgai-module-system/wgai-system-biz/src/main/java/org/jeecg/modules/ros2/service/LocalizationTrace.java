@@ -18,14 +18,14 @@ public class LocalizationTrace {
     private static final int MAX_SAMPLES = 4096;
     private static final long CALIBRATION_NS = TimeUnit.SECONDS.toNanos(90);
     private static final int MAX_CALIBRATION_SAMPLES = 12000;
-    private static final long NAVIGATION_CAPTURE_NS = TimeUnit.SECONDS.toNanos(90);
-    private static final int MAX_NAVIGATION_SAMPLES = 16000;
+    private static final long NAVIGATION_CAPTURE_NS = TimeUnit.MINUTES.toNanos(5);
+    private static final int MAX_NAVIGATION_SAMPLES = 80000;
 
     private final long origin = System.nanoTime();
     private final Deque<Sample> recent = new ArrayDeque<>();
     private Stop lastStop;
     private Calibration calibration;
-    private NavigationCapture navigationCapture;
+    private volatile NavigationCapture navigationCapture;
     private NavigationCapture completedNavigationCapture;
 
     private static final class NavigationCapture {
@@ -34,12 +34,73 @@ public class LocalizationTrace {
         final long startedEpochMs = System.currentTimeMillis();
         final Map<String, Object> context;
         final List<Sample> samples = new ArrayList<>();
+        final List<PlcTiming> plc=new ArrayList<>();
+        long plcDropped;
         long dropped;
         long durationNs;
+        long lastBin=-1,anchorNs;
+        int motionCount;
+        double[] anchor;
 
         NavigationCapture(Map<String, Object> context) {
             this.context = context;
         }
+    }
+
+    // Independent bounded buffer: high-rate command timings do not evict navigation samples.
+    private static final class PlcTiming {
+        final long start,end;
+        final String channel,operation,address,error;
+        PlcTiming(long start,long end,String channel,String operation,String address,String error) {
+            this.start=start; this.end=end; this.channel=channel;
+            this.operation=operation; this.address=address; this.error=error;
+        }
+    }
+
+    boolean collectingPlc() {
+        NavigationCapture c=navigationCapture;
+        return c!=null && System.nanoTime()-c.startedNs<NAVIGATION_CAPTURE_NS;
+    }
+
+    void plcTiming(String channel,String operation,String address,long start,long end,String error) {
+        NavigationCapture c=navigationCapture;
+        if(c==null || end<c.startedNs || end-c.startedNs>NAVIGATION_CAPTURE_NS || end<start) return;
+        synchronized(c.plc) {
+            if(c!=navigationCapture) return;
+            if(c.plc.size()<60000) c.plc.add(new PlcTiming(start,end,channel,operation,address,error));
+            else c.plcDropped++;
+        }
+    }
+
+    private Map<String,Object> plcReport(NavigationCapture c) {
+        List<PlcTiming> events;
+        synchronized(c.plc) { events=new ArrayList<>(c.plc); }
+        events.sort(java.util.Comparator.comparingLong(e->e.start));
+        Map<String,Object> report=new LinkedHashMap<>(),stats=new LinkedHashMap<>();
+        Map<String,List<Double>> durations=new LinkedHashMap<>();
+        Map<String,Integer> failures=new LinkedHashMap<>();
+        List<Object[]> rows=new ArrayList<>(events.size());
+        for(PlcTiming e:events) {
+            double ms=(e.end-e.start)/1e6;
+            String key=e.channel+"."+e.operation+"."+e.address;
+            durations.computeIfAbsent(key,k->new ArrayList<>()).add(ms);
+            if(e.error!=null) failures.merge(key,1,Integer::sum);
+            rows.add(new Object[]{elapsedMs(e.start),e.channel,e.operation,e.address,ms,e.error});
+        }
+        durations.forEach((key,times)->{
+            java.util.Collections.sort(times);
+            int n=times.size();
+            Map<String,Object> line=new LinkedHashMap<>();
+            line.put("count",n); line.put("failures",failures.getOrDefault(key,0));
+            line.put("p50Ms",times.get((n-1)/2));
+            line.put("p95Ms",times.get((int)Math.ceil(n*.95)-1));
+            line.put("maxMs",times.get(n-1));
+            stats.put(key,line);
+        });
+        report.put("columns",new String[]{"startedMs","channel","operation","addressOrLock","durationMs","error"});
+        report.put("notes","JVM monotonic ms as in receivedMs. lockWait measures Java monitor entry. S7 calls include library queue and transport. Connection flags reflect local socket state. Emergency write return is not physical standstill.");
+        report.put("dropped",c.plcDropped); report.put("summary",stats); report.put("rows",rows);
+        return report;
     }
 
     private static final class Calibration {
@@ -108,14 +169,97 @@ public class LocalizationTrace {
         add(source, System.nanoTime(), System.currentTimeMillis(), new LinkedHashMap<>(fields));
     }
 
+    // Allocate only during a navigation capture, at most once per 100 ms time bin.
+    public synchronized Map<String,Object> beginMotionSample(long ns) {
+        NavigationCapture c=navigationCapture;
+        if(c==null || ns<c.startedNs || ns-c.startedNs>=NAVIGATION_CAPTURE_NS) return null;
+        long bin=(ns-c.startedNs)/100_000_000L;
+        if(bin<=c.lastBin) return null;
+        c.lastBin=bin;
+        Map<String,Object> row=new LinkedHashMap<>();
+        row.put("captureId",c.id);
+        return row;
+    }
+
+    private static double[][] corners(double x,double y,double yaw) {
+        double c=Math.cos(yaw),s=Math.sin(yaw);
+        double dx=ObstacleGuardService.CHASSIS_X,dy=ObstacleGuardService.CHASSIS_Y;
+        return org.jeecg.modules.ros2.model.ParkingBay.sweptFootprint(
+                new double[]{x-c*dx+s*dy,y-s*dx-c*dy,yaw},0,0);
+    }
+
+    public void motionSample(Map<String,Object> row,long ns,long epoch,long odomMs,
+                             double x,double y,double yaw,double steer,ObstacleGuardService guard,
+                             RobotHardwareService hw) {
+        if(hw!=null) hw.motionDiagnostics(row);
+        double c=Math.cos(yaw),s=Math.sin(yaw);
+        double cx=x+c*ObstacleGuardService.CHASSIS_X-s*ObstacleGuardService.CHASSIS_Y;
+        double cy=y+s*ObstacleGuardService.CHASSIS_X+c*ObstacleGuardService.CHASSIS_Y;
+        row.putIfAbsent("frame","camera_init");
+        row.put("odomAgeMs",epoch-odomMs);
+        row.put("centerXY",new double[]{cx,cy});
+        row.put("yawDeg",Math.toDegrees(yaw));
+        row.put("footprintXY",corners(cx,cy,yaw));
+        row.put("radar",guard.info());
+        row.put("leftM",guard.getLeftClearanceM()==Double.MAX_VALUE?null:guard.getLeftClearanceM());
+        row.put("rightM",guard.getRightClearanceM()==Double.MAX_VALUE?null:guard.getRightClearanceM());
+        double k=guard.drivingCurvature(steer);
+        double travel=hw==null?0:hw.getObstacleStopDistance();
+        if(guard.isReverseFrame()) travel=-travel;
+        row.put("guardTravelM",travel);
+        row.put("guardCurvature",k);
+        // Sample the longitudinal guard only. Shift/spin use separate interlocks.
+        if(Double.isFinite(travel) && travel!=0) {
+            int n=(int)Math.min(32,Math.max(1,Math.ceil(Math.abs(travel)/.05)));
+            double[][][] sweep=new double[n][][];
+            for(int i=1;i<=n;i++) {
+                double d=travel*i/n,a=d*k;
+                double u=k==0?d:Math.sin(a)/k,v=k==0?0:(1-Math.cos(a))/k;
+                sweep[i-1]=corners(cx+c*u-s*v,cy+s*u+c*v,yaw+a);
+            }
+            row.put("guardSweepXY",sweep);
+        }
+        synchronized(this) {
+            NavigationCapture cap=navigationCapture;
+            if(cap==null || !cap.id.equals(row.get("captureId"))) return;
+            if(odomMs<=0 || epoch-odomMs>300 || epoch<odomMs) cap.anchor=null;
+            else {
+                double[] p=cap.anchor;
+                boolean reset=p==null || ns-cap.anchorNs>2_000_000_000L;
+                if(!reset) {
+                    double dx=cx-p[0],dy=cy-p[1],da=NavigationGeometry.wrap(yaw-p[2]);
+                    double h=p[2]+da/2,along=dx*Math.cos(h)+dy*Math.sin(h),side=dy*Math.cos(h)-dx*Math.sin(h);
+                    double chord=Math.hypot(dx,dy);
+                    if(chord>=.04 || Math.abs(da)>=.035) {
+                        row.put("motionWindowMs",(ns-cap.anchorNs)/1e6);
+                        row.put("deltaYawDeg",Math.toDegrees(da));
+                        row.put("alongM",along);
+                        row.put("lateralM",side);
+                        row.put("observedMotion",chord<.04?"rotation":Math.abs(side)>Math.abs(along)?"lateral":along<0?"reverse":"forward");
+                        if(chord>=.08 && Math.abs(da)>=.035 && Math.abs(side)<.2*chord)
+                            row.put("estimatedRadiusM",chord/(2*Math.abs(Math.sin(da/2))));
+                    }
+                    reset=chord>=.2 || Math.abs(da)>=.10;
+                }
+                if(reset) {
+                    cap.anchor=new double[]{cx,cy,yaw};
+                    cap.anchorNs=ns;
+                }
+            }
+            cap.motionCount++;
+            add("motion-radar",ns,epoch,row);
+        }
+    }
+
     public synchronized Map<String, Object> startNavigationCapture(Map<String, Object> context) {
         if (navigationCapture != null &&
                 System.nanoTime() - navigationCapture.startedNs < NAVIGATION_CAPTURE_NS) {
             throw new IllegalArgumentException("已有导航日志正在采集");
         }
+        completedNavigationCapture=null;
         navigationCapture = new NavigationCapture(new LinkedHashMap<>(context));
         for (Sample sample : recent) {
-            if (sample.receivedNs >= navigationCapture.startedNs - BEFORE_NS) navigationCapture.samples.add(sample);
+            if (!"motion-radar".equals(sample.values.get("source")) && sample.receivedNs >= navigationCapture.startedNs - BEFORE_NS) navigationCapture.samples.add(sample);
         }
         Map<String, Object> state = new LinkedHashMap<>();
         state.put("captureId", navigationCapture.id);
@@ -131,11 +275,14 @@ public class LocalizationTrace {
         List<Map<String, Object>> rows = new ArrayList<>(samples.size());
         for (Sample sample : samples) rows.add(sample.values);
         Map<String, Object> result = new LinkedHashMap<>();
+        result.put("plcDiagnostics",plcReport(capture));
         result.put("captureId", capture.id);
         result.put("startedEpochMs", capture.startedEpochMs);
         result.put("durationMs", capture.durationNs / 1_000_000);
         result.put("preRollSeconds", TimeUnit.NANOSECONDS.toSeconds(BEFORE_NS));
         result.put("droppedSamples", capture.dropped);
+        result.put("motionRadarSamples", capture.motionCount);
+        result.put("motionRadarNotes","At most 10 Hz on cloud receipt. Odometry frame metres, CCW degrees; hitXYZ uses cloudFrame. hitXYZ is one point from the first accepted bin. guardSweepXY samples the longitudinal guard at stop distance, not lateral/rotation control. estimatedRadiusM uses odometry chord and yaw change, not wheel feedback.");
         result.put("context", capture.context);
         result.put("timeBasis", "receivedMs and readStartedMs are monotonic JVM times; rosStampNs is the ROS source timestamp");
         result.put("samples", rows);

@@ -91,6 +91,57 @@ public class ROS2BridgeService {
         return previewBetween(current, entry, "导航路线");
     }
 
+    private volatile Map<String,Object> latticeResult;
+    double[][] previewGuide(double[] start,double[] goal) throws IOException {
+        if (!isAmclAlive(60000)) throw new IOException("引导路线缺少有效定位");
+        return previewBetween(start,goal,Nav2PreviewPlanner.GUIDE);
+    }
+
+    double[][] previewShortLattice(double[] start,double[] goal,String label) throws IOException {
+        WebSocketSession client=session;
+        if (!planningPreview() || client==null || !client.isOpen()) throw new IOException("预览连接不可用");
+        double previous=LatticeHealth.planningTime(this);
+        boolean changed=previous>2.5;
+        try {
+            requirePreviewSession(client);
+            if (changed && !LatticeHealth.setPlanningTime(this,2.5))
+                throw new IOException("无法设置短时搜索预算");
+            requirePreviewSession(client);
+            return previewLattice(start,goal,label,Math.min(previewTimeoutMs,3500L));
+        } finally {
+            if (changed && session==client && client.isOpen()) {
+                try {
+                    if (LatticeHealth.planningTime(this)==2.5 && !LatticeHealth.setPlanningTime(this,previous))
+                        log.warn("未能恢复 ManeuverLattice 规划时限 {} 秒",previous);
+                } catch (IOException | RuntimeException e) {
+                    log.warn("恢复 ManeuverLattice 规划时限失败",e);
+                }
+            }
+        }
+    }
+    Map<String,Object> lastLatticePlan() { return latticeResult; }
+
+    double[][] previewLattice(double[] start,double[] goal,String label) throws IOException {
+        return previewLattice(start,goal,label,previewTimeoutMs);
+    }
+
+    private double[][] previewLattice(double[] start,double[] goal,String label,long timeout) throws IOException {
+        WebSocketSession client=session;
+        if (!planningPreview() || client==null || !client.isOpen() || !isAmclAlive(60000))
+            throw new IOException("State Lattice 规划连接或定位不可用");
+        Map<String,Object> attempt=new java.util.LinkedHashMap<>();
+        attempt.put("label",label);
+        try {
+            double[][] path=previewPlanner.compute(client,start,goal,label,timeout,LatticePrimitives.ID);
+            requirePreviewSession(client);
+            attempt.put("points",path.length);
+            return path;
+        } finally {
+            attempt.put("time",System.currentTimeMillis());
+            if (client==session) latticeResult=attempt;
+        }
+    }
+
     double[][] previewBetween(double[] start, double[] goal, String label) throws IOException {
         WebSocketSession client = session;
         if (!planningPreview() || client == null || !client.isOpen()) throw new IOException("路线试算连接不可用");
@@ -507,6 +558,7 @@ public class ROS2BridgeService {
                     this::onServiceResponse,
                     this::updateAmclPose      // ← 新增：/amcl_pose 收到时更新本地缓存
             );
+            previewPlanner.setTrace(localizationTrace);
             handler.setPlannerLog(previewPlanner::onPlannerLog);
             handler.setNavigationWarning(line -> {
                 java.util.function.Consumer<String> listener = navigationWarning;
@@ -543,6 +595,7 @@ public class ROS2BridgeService {
         //   /Odometry /amcl_pose /plan 点云全收不到、isConnected() 却是 true。
         //   现场表现"重启 ROS 栈、切菜单都没用，只有重启 Java 才恢复"(2026-09-15)
         this.session = connectedSession;
+        latticeResult=null;
         connectedAtMs = System.currentTimeMillis();
         subscribeToTopics();
         for (Runnable l : connectListeners) {
@@ -617,7 +670,8 @@ public class ROS2BridgeService {
         //    Nav2 在以下情况推送：
         //      status=4 到达目标 → 前端弹"导航完成"、清除路径线
         //      status=6 导航失败 → 前端弹"导航失败"警告
-        subscribe("/navigate_to_pose/_action/status", "action_msgs/GoalStatusArray", 500);
+        // Event stream: throttling can drop CANCELED immediately after CANCELING.
+        subscribe("/navigate_to_pose/_action/status", "action_msgs/GoalStatusArray", 0);
 
         log.info("✅ 话题订阅完成: /cloud_registered /Odometry /amcl_pose /plan /cmd_vel /navigate_to_pose/_action/status");
     }
@@ -676,7 +730,7 @@ public class ROS2BridgeService {
         subscribe("/plan",        "nav_msgs/Path", 500);
         subscribe("/amcl_pose",   "geometry_msgs/PoseWithCovarianceStamped", 0);
         subscribe("/navigate_to_pose/_action/status",
-                "action_msgs/GoalStatusArray", 500);
+                "action_msgs/GoalStatusArray", 0);
         log.info("✅ Nav2 topic 已重新订阅");
     }
 
@@ -795,12 +849,71 @@ public class ROS2BridgeService {
      *
      * @return service_response 里的 values 对象；未连接/超时返回 null。
      */
+    // Multi-megabyte GetCostmap responses must not queue behind /Odometry or
+    // block its decoder. This connection has no subscriptions or drive callbacks.
+    private final Object costmapLock=new Object();
+    private WebSocketSession costmapSession,costmapOwner;
+    @PreDestroy
+    public void closeCostmapChannel() {
+        synchronized(costmapLock) {
+            try { if(costmapSession!=null) costmapSession.close(); }
+            catch(IOException e) { log.debug("关闭代价地图连接失败",e); }
+            costmapSession=null; costmapOwner=null;
+        }
+    }
+
+    private JsonObject requestCostmap(JsonObject request,CompletableFuture<JsonObject> reply,long timeout) throws Exception {
+        synchronized(costmapLock) {
+            WebSocketSession owner=session;
+            if(owner==null || !owner.isOpen()) return null;
+            if(costmapSession==null || !costmapSession.isOpen() || costmapOwner!=owner) {
+                closeCostmapChannel();
+                org.springframework.web.socket.handler.TextWebSocketHandler reader=
+                        new org.springframework.web.socket.handler.TextWebSocketHandler() {
+                    @Override public void afterConnectionEstablished(WebSocketSession socket) {
+                        socket.setTextMessageSizeLimit(64*1024*1024);
+                    }
+                    private final StringBuilder fragments=new StringBuilder();
+                    @Override public boolean supportsPartialMessages() { return true; }
+                    @Override protected void handleTextMessage(WebSocketSession socket,TextMessage frame) throws IOException {
+                        if((long)fragments.length()+frame.getPayloadLength()>64L*1024*1024)
+                            throw new IOException("代价地图响应过大");
+                        fragments.append(frame.getPayload());
+                        if(!frame.isLast()) return;
+                        String payload=fragments.toString();
+                        fragments.setLength(0);
+                        JsonObject msg=new com.google.gson.JsonParser().parse(payload).getAsJsonObject();
+                        if(!msg.has("op") || !"service_response".equals(msg.get("op").getAsString())
+                                || !msg.has("id") || !msg.get("id").getAsString().startsWith("grid_")) return;
+                        onServiceResponse(msg);
+                    }
+                };
+                org.springframework.util.concurrent.ListenableFuture<WebSocketSession> connecting=
+                        webSocketClient.doHandshake(reader,new WebSocketHttpHeaders(),new URI(ros2Config.getBridgeUrl()));
+                try { costmapSession=connecting.get(1500,TimeUnit.MILLISECONDS); }
+                catch(Exception e) { connecting.cancel(true); throw e; }
+                costmapOwner=owner;
+            }
+            try {
+                costmapSession.sendMessage(new TextMessage(request.toString()));
+                JsonObject result=reply.get(timeout,TimeUnit.MILLISECONDS);
+                if(session==owner && owner.isOpen() && result!=null && result.has("map")) return result;
+                closeCostmapChannel();
+                return null;
+            } catch(Exception e) {
+                closeCostmapChannel();
+                throw e;
+            }
+        }
+    }
+
     public JsonObject callService(String service, String type, JsonObject args, long timeoutMs) {
         if (!isConnected()) {
             log.warn("[callService] rosbridge 未连接，无法调用 {}", service);
             return null;
         }
-        String id = "svc_" + serviceCallSeq.incrementAndGet() + "_" + System.currentTimeMillis();
+        boolean grid="/global_costmap/get_costmap".equals(service);
+        String id = (grid?"grid_":"svc_") + serviceCallSeq.incrementAndGet() + "_" + System.currentTimeMillis();
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         pendingServiceCalls.put(id, future);
 
@@ -812,11 +925,15 @@ public class ROS2BridgeService {
         if (args != null) json.add("args", args);
 
         try {
+            if(grid) return requestCostmap(json,future,timeoutMs);
             send(json.toString());
             log.info("[callService] -> {} id={} args={}", service, id, args);
             JsonObject values = future.get(timeoutMs, TimeUnit.MILLISECONDS);
             log.info("[callService] <- {} id={} ok", service, id);
             return values;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
         } catch (TimeoutException te) {
             log.error("[callService] ★超时 {}ms 未收到响应: {} id={}", timeoutMs, service, id);
             return null;
@@ -844,6 +961,11 @@ public class ROS2BridgeService {
             }
             // rosbridge 层 result=true 才算调用成功；真正的 srv 字段在 values 里
             boolean bridgeOk = !msg.has("result") || msg.get("result").getAsBoolean();
+            if (!bridgeOk && id.startsWith("grid_")) {
+                log.warn("[callService] 全局代价地图服务返回失败 id={}",id);
+                future.complete(null);
+                return;
+            }
             if (!bridgeOk) log.warn("[callService] rosbridge result=false id={} msg={}", id, msg);
             JsonObject values = (msg.has("values") && msg.get("values").isJsonObject())
                     ? msg.getAsJsonObject("values") : new JsonObject();

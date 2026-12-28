@@ -25,6 +25,8 @@ public class SteeringCurve {
         this.right45 = right45;
     }
 
+    boolean calibrated() { return enabled; }
+
     // Interpolate curvature, including the zero-curvature straight line.
     double angle(double curvature, double wheelbase) {
         if (!enabled) return -Math.toDegrees(Math.atan(wheelbase * curvature));

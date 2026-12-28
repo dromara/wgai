@@ -83,6 +83,36 @@ public class ObstacleGuardService {
         return Math.max(steeringCurve.radius(-45, wheelbaseM), steeringCurve.radius(45, wheelbaseM));
     }
 
+    // Map predictions must never replace live clearance, timestamps or obstacle state.
+    ObstacleGuardService predictionGuard() {
+        ObstacleGuardService copy=new ObstacleGuardService();
+        copy.wheelbaseM=wheelbaseM;
+        copy.steeringCurve=steeringCurve;
+        copy.straightAngleDeg=straightAngleDeg;
+        copy.bumperGuardM=bumperGuardM;
+        copy.corridorMarginM=corridorMarginM;
+        copy.parallelWallSpreadM=parallelWallSpreadM;
+        copy.corridorRangeM=corridorRangeM;
+        copy.minPoints=minPoints;
+        copy.bucketM=bucketM;
+        // Synthetic cells have no elevation. They all lie inside the height band.
+        copy.lidarHeightM=1;
+        copy.vehicleHeightM=2;
+        copy.groundClearanceM=0;
+        return copy;
+    }
+
+    double predictionAngle(double curvature) { return steeringCurve.angle(curvature,wheelbaseM); }
+    double corridorMargin() { return corridorMarginM; }
+    double predictionBucket() { return bucketM; }
+    double predictionRange() { return corridorRangeM; }
+
+    public boolean calibratedSteering() { return steeringCurve.calibrated(); }
+
+    public double steeringRadiusM(double signedDegrees) {
+        return steeringCurve.radius(signedDegrees,wheelbaseM);
+    }
+
     public double getWheelbaseM() { return wheelbaseM; }
 
     /** Signed curvature about base_link, positive left. Same calibration as the lidar arc. */
@@ -150,17 +180,45 @@ public class ObstacleGuardService {
     private volatile double lastLeftClearM  = Double.MAX_VALUE;
     private volatile double lastRightClearM = Double.MAX_VALUE;
 
-    /** 最近一次判定结果：车头前方净空(m)，Double.MAX_VALUE = 走廊内没东西 */
+    /** 最近一次判定结果：当前行驶方向净空(m)，Double.MAX_VALUE = 走廊内没东西 */
     private volatile double lastClearanceM = Double.MAX_VALUE;
     /** 最近一次判定时刻，用于上游判断数据是否已经过期 */
     private volatile long   lastUpdateMs   = 0L;
     /** 最近一次判定时走廊内命中的点数，排查"到底是没东西还是没数据"用 */
-    // 默认保留原判定。只有普通导航确认前进后才区分车尾余量的进入和离开。
+    // 静止且方向未确认时保留原判定，前进、倒车各自检查相应方向。
     private volatile java.util.function.BooleanSupplier forwardMotion = () -> false;
-    private volatile boolean lastForwardFrame;
+    private volatile java.util.function.BooleanSupplier reverseMotion = () -> false;
+    static final class WallRelease {
+        final double[] map,odom;
+        final double limit;
+        final java.util.function.BooleanSupplier active;
+        final java.util.function.BiPredicate<Double,Double> wall;
+        WallRelease(double[] map,double[] odom,double limit,java.util.function.BooleanSupplier active,
+                    java.util.function.BiPredicate<Double,Double> wall) {
+            this.map=map.clone();this.odom=odom.clone();this.limit=limit;this.active=active;this.wall=wall;
+        }
+        boolean aligned(double x,double y,double yaw) {
+            double dx=x-odom[0],dy=y-odom[1],c=Math.cos(odom[2]),s=Math.sin(odom[2]);
+            double back=-dx*c-dy*s;
+            return back>=-.005 && back<=limit+.02 && Math.abs(-dx*s+dy*c)<=.02 &&
+                    Math.cos(yaw-odom[2])>=Math.cos(Math.toRadians(.5)) && active.getAsBoolean();
+        }
+        boolean matches(double px,double py) {
+            double angle=map[2]-odom[2],dx=px-odom[0],dy=py-odom[1];
+            return wall.test(map[0]+dx*Math.cos(angle)-dy*Math.sin(angle),
+                    map[1]+dx*Math.sin(angle)+dy*Math.cos(angle));
+        }
+    }
+    private volatile WallRelease release,lastRelease;
+    void setWallRelease(WallRelease value) { release=value; }
+    boolean ownsRelease(WallRelease value) { return release==value; }
+    boolean hasReleaseFrame(WallRelease value) { return lastRelease==value; }
+    private volatile int lastDirection;
+    void setReverseMotion(java.util.function.BooleanSupplier motion) { reverseMotion = motion; }
+    boolean isReverseFrame() { return lastDirection < 0; }
 
     void setForwardMotion(java.util.function.BooleanSupplier motion) { forwardMotion = motion; }
-    boolean isForwardFrame() { return lastForwardFrame; }
+    boolean isForwardFrame() { return lastDirection > 0; }
 
     private volatile String lastHitDirection = "";
 
@@ -187,7 +245,7 @@ public class ObstacleGuardService {
     private volatile double lastTurnRadiusM   = Double.MAX_VALUE;
 
     /**
-     * 用一帧**全量**点云(抽稀前)刷新前向净空。
+     * 用一帧**全量**点云(抽稀前)刷新行驶方向净空。
      *
      * @param raw         PointCloud2 原始字节
      * @param pointStep   每点字节数
@@ -196,12 +254,25 @@ public class ObstacleGuardService {
      * @param poseX/poseY/poseTheta 车体在 camera_init 系的位姿
      * @param steerAngleDeg 当前舵角(VW1006 实际下发值，负=左 正=右)。0 按直行走矩形走廊，
      *                      否则按转弯圆弧扫掠判定
-     * @return 车头前方可行驶距离(m)，打舵时是弧长；无障碍时返回 Double.MAX_VALUE
+     * @return 行驶方向可行驶距离(m)，打舵时是弧长；无障碍时返回 Double.MAX_VALUE
      */
     public double updateFromCloud(byte[] raw, int pointStep, int totalPoints,
                                   int xOff, int yOff, int zOff,
                                   double poseX, double poseY, double poseTheta,
                                   double steerAngleDeg) {
+        return updateFromCloud(raw,pointStep,totalPoints,xOff,yOff,zOff,poseX,poseY,poseTheta,steerAngleDeg,null);
+    }
+
+    /** Optional trace only. Keep one original point from the winning bin after wall exclusion. */
+    public double updateFromCloud(byte[] raw,int pointStep,int totalPoints,int xOff,int yOff,int zOff,
+                                  double poseX,double poseY,double poseTheta,double steerAngleDeg,
+                                  Map<String,Object> trace) {
+        return updateFromCloud(raw,pointStep,totalPoints,xOff,yOff,zOff,poseX,poseY,poseTheta,steerAngleDeg,trace,false);
+    }
+
+    double updateFromCloud(byte[] raw,int pointStep,int totalPoints,int xOff,int yOff,int zOff,
+                           double poseX,double poseY,double poseTheta,double steerAngleDeg,
+                           Map<String,Object> trace,boolean verifiedDeparture) {
         // 点云 z 在 camera_init 系(原点=雷达开机位置)，离地高度 = z + 雷达安装高度
         double zMin = -lidarHeightM + groundClearanceM;
         double zMax = -lidarHeightM + vehicleHeightM;
@@ -209,7 +280,12 @@ public class ObstacleGuardService {
         double cos = Math.cos(poseTheta);
         double sin = Math.sin(poseTheta);
 
-        final boolean forward = forwardMotion.getAsBoolean();
+        final boolean reverse = reverseMotion.getAsBoolean();
+        WallRelease requested=release;
+        WallRelease live=requested!=null && reverse && steerAngleDeg==0 &&
+                requested.aligned(poseX,poseY,poseTheta)?requested:null;
+        int recedingPoints=0,validPoints=0;
+        final boolean forward = !reverse && forwardMotion.getAsBoolean();
         final double range = corridorRangeM, margin = corridorMarginM;
         final double bucket = Math.max(0.01, bucketM);
         final int minimum = Math.max(1, minPoints);
@@ -227,6 +303,7 @@ public class ObstacleGuardService {
         // 按距离分档计数：档号 = floor(净空 / bucketM)。只需要最近的那几档，用稀疏计数即可
         final int buckets = (int) Math.ceil(range / bucket) + 1;
         int[] hist = new int[buckets], directions = new int[buckets];
+        int[] witness = trace==null ? null : new int[buckets];
 
         // 左右侧向净空(平移对位/窄通道侧移用)：车身纵向范围内，离左/右侧边多远有东西。同样分档 + minPoints 去飞点
         final int sideBuckets = (int) Math.ceil(SIDE_RANGE_M / Math.max(0.01, bucketM)) + 1;
@@ -247,6 +324,7 @@ public class ObstacleGuardService {
             if (Float.isNaN(px) || Float.isInfinite(px)
                     || Float.isNaN(py) || Float.isInfinite(py)) continue;
 
+            validPoints++;
             // camera_init 世界系 → 车体系(逆旋转)
             double dx = px - poseX;
             double dy = py - poseY;
@@ -267,35 +345,42 @@ public class ObstacleGuardService {
             int direction = directionBit(bx, by);
             if (mirror) by = -by;
             double gap = Math.max(by - left, right - by);
-            double ahead = bx - FOOTPRINT_FRONT_M;
-            boolean bumper = ahead >= 0 && ahead <= straightRange;
+            // Keep the front bumper guard while adding the rear leading edge in reverse.
+            double ahead = reverse && bx <= FOOTPRINT_BACK_M ? FOOTPRINT_BACK_M - bx : bx - FOOTPRINT_FRONT_M;
+            // Only the verified straight departure can discount a mapped front wall.
+            boolean receding=reverse && steerAngleDeg==0 && ahead>.05 && bx>FOOTPRINT_FRONT_M &&
+                    (verifiedDeparture || live!=null && gap<=margin && ahead<=straightRange && live.matches(px,py));
+            if(receding) recedingPoints++;
+            boolean bumper = !receding && ahead >= 0 && ahead <= straightRange;
             // 车身内部回波不作为新障碍。车头边界及车体外的近距离点仍检查。
-            if (gap < 0 && ahead < 0 && bx > FOOTPRINT_BACK_M) continue;
+            if (gap < 0 && bx < FOOTPRINT_FRONT_M && bx > FOOTPRINT_BACK_M) continue;
             double hit = bumper && gap <= 0 ? ahead : Double.POSITIVE_INFINITY;
             if (turnR != Double.MAX_VALUE) {
-                hit = Math.min(hit, arcTravelToHit(bx, by, cy, turnR, left, right, false));
+                hit = Math.min(hit, arcTravelToHit(bx, by, cy, turnR, left, right, reverse, false));
             }
             int bodyBin = hit <= range ? (int) (hit / bucket) : -1;
-            if (bodyBin >= 0 && bodyBin < buckets) { hist[bodyBin]++; directions[bodyBin] |= direction; }
+            if (bodyBin >= 0 && bodyBin < buckets) { if(witness!=null) witness[bodyBin]=i+1; hist[bodyBin]++; directions[bodyBin] |= direction; }
 
             if (margin <= 0) continue;
             // 只有原本在车身侧边外的点有资格作为平行墙。实车碰撞档始终保留。
             WallProfile wall = by > left ? leftWall : rightWall;
-            int cell = gap > 0 && gap <= margin ? wall.observe(bx, gap) : -1;
+            int cell = gap > 0 && gap <= margin ? wall.observe(reverse ? FOOTPRINT_FRONT_M + FOOTPRINT_BACK_M - bx : bx, gap) : -1;
             double extra = bumper && gap <= margin ? ahead : Double.POSITIVE_INFINITY;
             if (turnR != Double.MAX_VALUE) {
                 extra = Math.min(extra, arcTravelToHit(bx, by, cy, turnR, left + margin, right - margin,
-                        forward && bx >= FOOTPRINT_BACK_M && bx < CHASSIS_X && gap > 0 && gap <= margin));
+                        reverse, gap > 0 && gap <= margin && (reverse
+                                ? bx <= FOOTPRINT_FRONT_M && bx > CHASSIS_X
+                                : forward && bx >= FOOTPRINT_BACK_M && bx < CHASSIS_X)));
             }
             if (extra >= hit || extra > range) continue;
             int bin = (int) (extra / bucket);
             if (bin == bodyBin || bin >= buckets) continue;
-            if (cell < 0) { hist[bin]++; directions[bin] |= direction; }
-            else wall.defer(cell, bin, buckets, direction);
+            if (cell < 0) { if(witness!=null && witness[bin]<=0) witness[bin]=-i-1; hist[bin]++; directions[bin] |= direction; }
+            else wall.defer(cell, bin, buckets, direction, witness==null?0:i+1);
         }
 
-        int excluded = leftWall.merge(hist, directions, minimum, parallelWallSpreadM)
-                + rightWall.merge(hist, directions, minimum, parallelWallSpreadM);
+        int excluded = leftWall.merge(hist, directions, minimum, parallelWallSpreadM,witness)
+                + rightWall.merge(hist, directions, minimum, parallelWallSpreadM,witness);
         lastParallelBins = excluded;
         double clearance = Double.MAX_VALUE;
         int hitPoints = 0, hitMask = 0;
@@ -304,6 +389,11 @@ public class ObstacleGuardService {
                 clearance = b * bucket;
                 hitPoints = hist[b];
                 hitMask = directions[b];
+                if(witness!=null && witness[b]!=0) {
+                    int offset=(Math.abs(witness[b])-1)*pointStep;
+                    trace.put("hitXYZ",new double[]{readFloat(raw,offset+xOff),readFloat(raw,offset+yOff),readFloat(raw,offset+zOff)});
+                    trace.put("hitBand",witness[b]>0?"body":"margin");
+                }
                 break;
             }
         }
@@ -311,13 +401,27 @@ public class ObstacleGuardService {
         lastLeftClearM  = firstHit(leftHist);
         lastRightClearM = firstHit(rightHist);
 
+        if(requested!=null && (live==null || release!=requested || !live.active.getAsBoolean()
+                || validPoints<minimum || (long)pointStep*totalPoints>raw.length)) {
+            clearance=0;
+            live=null;
+        }
+        if(live!=null && (lastLeftClearM<margin || lastRightClearM<margin)) {
+            clearance=0;
+            lastHitDirection=lastLeftClearM<margin?"左侧":"右侧";
+        }
+        if(trace!=null && requested!=null) {
+            trace.put("wallRelease",live!=null);
+            trace.put("recedingWallPoints",recedingPoints);
+        }
         lastClearanceM   = clearance;
-        lastForwardFrame = forward;
         lastHitPoints    = hitPoints;
-        lastHitDirection = describeDirections(hitMask);
+        if(live==null || !(lastLeftClearM<margin || lastRightClearM<margin)) lastHitDirection = describeDirections(hitMask);
         lastSteerAngleDeg = steerAngleDeg;
         lastTurnRadiusM  = arc ? turnR : Double.MAX_VALUE;
         lastUpdateMs     = System.currentTimeMillis();
+        lastDirection = reverse ? -1 : forward ? 1 : 0;
+        lastRelease=live;
         return clearance;
     }
 
@@ -332,6 +436,7 @@ public class ObstacleGuardService {
         final double[] near, far;
         final int[] count;
         final int[][] deferred, regions;
+        int[][] points;
 
         WallProfile(double range) {
             int n = (int) Math.ceil((FOOTPRINT_FRONT_M - FOOTPRINT_BACK_M + range) / CELL) + 1;
@@ -351,14 +456,19 @@ public class ObstacleGuardService {
             return i;
         }
 
-        void defer(int i, int bin, int bins, int direction) {
+        void defer(int i, int bin, int bins, int direction,int point) {
+            if(point!=0) {
+                if(points==null) points=new int[count.length][];
+                if(points[i]==null) points[i]=new int[bins];
+                points[i][bin]=point;
+            }
             if (regions[i] == null) regions[i] = new int[bins];
             regions[i][bin] |= direction;
             if (deferred[i] == null) deferred[i] = new int[bins];
             deferred[i][bin]++;
         }
 
-        int merge(int[] hist, int[] directions, int minimum, double tolerance) {
+        int merge(int[] hist, int[] directions, int minimum, double tolerance,int[] witness) {
             boolean[] parallel = new boolean[count.length];
             for (int start = 0; start + WINDOW <= count.length; start++) {
                 double min = Double.POSITIVE_INFINITY, max = 0;
@@ -377,6 +487,7 @@ public class ObstacleGuardService {
                 if (deferred[i] == null) continue;
                 if (parallel[i]) { excluded++; continue; }
                 for (int b = 0; b < hist.length; b++) {
+                    if(witness!=null && witness[b]==0 && points!=null && points[i]!=null) witness[b]=-points[i][b];
                     hist[b] += deferred[i][b];
                     directions[b] |= regions[i][b];
                 }
@@ -385,10 +496,10 @@ public class ObstacleGuardService {
         }
     }
 
-    /** 固定障碍相对车体顺时针转动。求轨迹圆与四条有限边的全部交点，
+    /** 镜像后前进时障碍相对车体顺时针转动，倒车时逆时针。求轨迹圆与四条有限边的全部交点，
      * 取最先遇到的交点。只取 X 正向的交点会漏掉转弯时车尾向外扫到的点。 */
     private static double arcTravelToHit(double x, double y, double cy, double radius,
-                                         double left, double right, boolean leavingRearMargin) {
+                                         double left, double right, boolean reverse, boolean leavingTrailingMargin) {
         double px = x - CHASSIS_X, py = y - cy;
         double front = FOOTPRINT_FRONT_M - CHASSIS_X, rear = FOOTPRINT_BACK_M - CHASSIS_X;
         double top = left - cy, bottom = right - cy;
@@ -407,10 +518,13 @@ public class ObstacleGuardService {
                 double b = sign * root;
                 if (vertical ? (b < bottom || b > top) : (b < rear || b > front)) continue;
                 double qx = vertical ? a : b, qy = vertical ? b : a;
-                // 右转已镜像。固定点相对车体的切向速度与 (qy,-qx) 同向。
-                // 只排除从后缘或后半侧边向外穿出的交点，切触、再次进入及实车扫掠仍检查。
-                if (leavingRearMargin && ((i == 1 && qy < -1e-8) || (i == 2 && qx < -1e-8))) continue;
-                double angle = Math.atan2(qx * py - qy * px, qx * px + qy * py);
+                // Relative velocity is (qy,-qx) forward and (-qy,qx) in reverse.
+                // Ignore only outward crossings of the trailing margin, never body contacts.
+                if (leavingTrailingMargin && (reverse
+                        ? (i == 0 && qy < -1e-8) || (i == 2 && qx > 1e-8)
+                        : (i == 1 && qy < -1e-8) || (i == 2 && qx < -1e-8))) continue;
+                double cross = qx * py - qy * px;
+                double angle = Math.atan2(reverse ? -cross : cross, qx * px + qy * py);
                 if (angle >= 0) best = Math.min(best, angle * radius);
             }
         }
@@ -446,6 +560,7 @@ public class ObstacleGuardService {
     public Map<String, Object> info() {
         Map<String, Object> m = new LinkedHashMap<>();
         double c = lastClearanceM;
+        m.put("reverseFrame", isReverseFrame());
         m.put("clearanceM",      c == Double.MAX_VALUE ? null : Math.round(c * 100.0) / 100.0);
         m.put("direction", lastHitDirection);
         m.put("hitPoints",       lastHitPoints);

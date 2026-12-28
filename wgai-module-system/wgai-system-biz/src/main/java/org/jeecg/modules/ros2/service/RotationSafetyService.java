@@ -91,6 +91,14 @@ public class RotationSafetyService {
     private final double[] binMinDist = new double[BIN_COUNT];
     /** 每个扇区最后一次更新时间，用于超期判定 */
     private final long[]   binStamp   = new long[BIN_COUNT];
+    // Keep a second polar window in the odometry frame. Body-frame bins from
+    // different headings cannot be compared against a partial turn.
+    private final double[] worldMin = new double[BIN_COUNT];
+    private final long[] worldStamp = new long[BIN_COUNT];
+    private double originX,originY,centerDrift;
+    private boolean anchored;
+
+    double turnMargin() { return safetyMarginM; }
 
     private double  lastPoseX;
     private double  lastPoseY;
@@ -156,6 +164,13 @@ public class RotationSafetyService {
             lastPoseY = poseY;
             lastPoseTheta = poseTheta;
             hasLastPose = true;
+            double cx=poseX-cos*getCenterOffsetM()-sin*getCenterLeftM();
+            double cy=poseY-sin*getCenterOffsetM()+cos*getCenterLeftM();
+            centerDrift=Math.hypot(cx-originX,cy-originY);
+            if (!anchored || centerDrift>.05) {
+                java.util.Arrays.fill(worldStamp,0L);
+                originX=cx; originY=cy; centerDrift=0; anchored=true;
+            }
 
             for (int i = 0; i < totalPoints; i++) {
                 int base = i * pointStep;
@@ -175,6 +190,11 @@ public class RotationSafetyService {
                         || Float.isNaN(py) || Float.isInfinite(py)) {
                     continue;
                 }
+                double wx=px-originX,wy=py-originY;
+                int sector=((int)Math.floor(Math.toDegrees(Math.atan2(wy,wx)))+360)%360;
+                double range=Math.sqrt(wx*wx+wy*wy);
+                if (now-worldStamp[sector]>cloudWindowMs || range<worldMin[sector]) worldMin[sector]=range;
+                worldStamp[sector]=now;
 
                 // camera_init 世界系 → 车体系(逆旋转)
                 double dx = px - poseX;
@@ -203,7 +223,46 @@ public class RotationSafetyService {
         lastCloudMs = now;
     }
 
+    /** Each ray uses its closest return. Expand by the half-bin uncertainty
+     * and centre drift so a farther return on the same ray cannot be missed. */
+    Map<String,Object> checkTurn(double radians,double pad) {
+        int n=LatticeSweep.intervals(radians);
+        synchronized (binMinDist) {
+            Map<String,Object> result=check();
+            if (!Boolean.TRUE.equals(result.get("canRotate")) && !Boolean.TRUE.equals(result.get("obstructed")))
+                return result;
+            double margin=LatticeSweep.inflation(Math.max(pad,safetyMarginM),radians/n)+centerDrift;
+            double radius=Math.hypot(Math.max(LatticeSweep.FRONT,LatticeSweep.BACK)+margin,LatticeSweep.HALF+margin);
+            margin+=2*radius*Math.sin(Math.toRadians(.25));
+            long now=System.currentTimeMillis();
+            int fresh=0,hit=-1;
+            double[] cos=new double[n],sin=new double[n];
+            for(int j=0;j<n;j++) {
+                double a=lastPoseTheta+radians*((j+.5)/n);
+                cos[j]=Math.cos(a); sin[j]=Math.sin(a);
+            }
+            for(int i=0;i<BIN_COUNT;i++) {
+                if (worldStamp[i]==0 || now-worldStamp[i]>cloudWindowMs) continue;
+                fresh++;
+                if (worldMin[i]>radius || hit>=0) continue;
+                double a=Math.toRadians(i+.5), x=worldMin[i]*Math.cos(a), y=worldMin[i]*Math.sin(a);
+                for(int j=0;j<n;j++) {
+                    double u=x*cos[j]+y*sin[j],v=y*cos[j]-x*sin[j];
+                    if (u>=-LatticeSweep.BACK-margin && u<=LatticeSweep.FRONT+margin &&
+                            Math.abs(v)<=LatticeSweep.HALF+margin) { hit=i; break; }
+                }
+            }
+            boolean valid=anchored && fresh>0 && fresh>=BIN_COUNT*minCoverage &&
+                    now>=lastCloudMs && now-lastCloudMs<=cloudWindowMs && Double.isFinite(margin) && Double.isFinite(lastPoseTheta);
+            result.put("canRotate",valid && hit<0);
+            result.put("obstructed",valid && hit>=0);
+            result.put("message",!valid?"转角检查点云过期或覆盖不足":hit>=0?"剩余旋转扫掠区内有障碍":"剩余旋转扫掠区通过");
+            return result;
+        }
+    }
+
     private void clearBins() {
+        anchored=false;
         for (int i = 0; i < BIN_COUNT; i++) {
             binMinDist[i] = 0.0;
             binStamp[i]   = 0L;

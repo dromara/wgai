@@ -159,6 +159,23 @@ public class NavigationController {
         catch (Exception e) { return Result.error("读取自定义车位失败：" + e.getMessage()); }
     }
 
+    @PostMapping("/parking-route/custom/recognize")
+    public Result<?> recognizeParking(@RequestBody org.jeecg.modules.ros2.service.ParkingBoxPlanner request) {
+        try {
+            Map<String,Object> checked=mapController.recognizeParking(request);
+            if (!Boolean.TRUE.equals(checked.get("clear"))) return Result.error("固定倒车段净空不足");
+            ParkingBay bay=(ParkingBay)checked.get("bay");
+            if (!canCheckNavigation() || !mapController.stateLatticeEnabled())
+                checked.put("approachWarning","已识别车位，确认定位及 State Lattice 就绪后请试算回库");
+            else {
+                try { checked.put("approach",maneuverService.previewReturn(bay.accessPose(),checked)); }
+                catch (Exception ex) { checked.put("approachWarning","库外接入试算失败："+ex.getMessage()); }
+            }
+            if (!request.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新框选");
+            return Result.OK(checked);
+        } catch (Exception e) { return Result.error("车位识别失败："+e.getMessage()); }
+    }
+
     @PostMapping("/parking-route/custom/recalculate")
     public Result<?> recalculateParking(@RequestBody ParkingBay draft) {
         try { return Result.OK(mapController.recalculateParking(draft)); }
@@ -816,6 +833,11 @@ public class NavigationController {
             context.put("localizationTiming", bridgeService.localizationTiming(null));
             context.put("globalFootprintPaddingM", mapController.getGlobalFootprintPadding());
             context.put("geometry", mapController.navigationGeometrySnapshot());
+            if(obstacleGuardService!=null) context.put("radarAtStart",obstacleGuardService.info());
+            if(hardwareService!=null) {
+                context.put("stopDistanceM",hardwareService.getObstacleStopDistance());
+                context.put("plcChannelsAtStart",hardwareService.plcChannels());
+            }
             Map<String,Object> state = localizationTrace.startNavigationCapture(context);
             if (request != null && "1".equals(request.get("combined"))) fastLioCapture.start(state);
             return Result.OK(state);
@@ -828,6 +850,9 @@ public class NavigationController {
     public Result<Map<String, Object>> finishNavigationCapture(@RequestBody Map<String, String> request) {
         try {
             Map<String,Object> nav = localizationTrace.finishNavigationCapture(request.get("captureId"));
+            String manual = request.get("manualEvents");
+            if (manual != null && manual.length() <= 65536)
+                nav.put("manualBrowserEvents", manual.split("\n", 201));
             return Result.OK("1".equals(request.get("combined")) ? fastLioCapture.finish(nav) : nav);
         } catch (IllegalArgumentException e) {
             return Result.error(e.getMessage());
@@ -953,8 +978,20 @@ public class NavigationController {
             bridgeService.cancelParkingPath();
             return Result.error("固定轨迹还未确认停止，急停锁保持");
         }
-        hardwareService.clearEmergencyStopLock();
-        return Result.OK("Java 侧急停锁已解除");
+        if (!hardwareService.isEmergencyStopActive()) return Result.OK("急停锁未生效");
+        if (maneuverService.isRunning() || hardwareService.isTestActive() || hardwareService.isManeuverActive())
+            return Result.error("请先取消任务并松开手动控制");
+        RobotHardwareService.PlcStatus fb=hardwareService.readStatus();
+        if (!hardwareService.hasFreshFeedback() || hardwareService.isPlcFaultActive() || fb.isExternalStop()
+                || fb.isFault() || fb.isFaultEmergencyStop() || fb.isFaultBumper())
+            return Result.error("请先在现场排除急停、碰撞和底盘故障，确认 PLC 反馈正常");
+        if (fb.isWalking() || fb.getFeedbackSpeed()!=0 || fb.getFeedbackMotorRpm()!=0
+                || hardwareService.getLastRpm()!=0 || hardwareService.getCurrentMode()!=RobotHardwareService.DriveMode.STOP)
+            return Result.error("尚未确认停稳，保持急停锁");
+        try { hardwareService.clearEmergencyStopLock(); }
+        catch (IllegalStateException e) { return Result.error(e.getMessage()); }
+        if (hardwareService.isEmergencyStopActive()) return Result.error("复位未完成，请检查 PLC");
+        return Result.OK("急停锁已解除，请核对车身位置再发起任务");
     }
 
 // ─── 新接口 2: PLC 实时状态查询 (前端每秒轮询) ───────────────────────────

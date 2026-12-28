@@ -244,6 +244,10 @@ public class RobotHardwareService {
     @Value("${plc.reverse.max-distance-m:2.0}")
     private volatile double reverseMaxDistanceM;
 
+    /** A ceiling only. The worker binds each verified inbound leg to its actual length. */
+    @Value("${plc.reverse.parking-max-distance-m:20.0}")
+    private volatile double parkingReverseMaxDistanceM;
+
     /** 机动(原地旋转/平移)切模式后，等 PLC 模式反馈位点亮的最长时间。舵轮要转到位，给足 */
     @Value("${plc.maneuver.mode-switch-timeout-ms:8000}")
     private volatile long modeSwitchTimeoutMs;
@@ -424,10 +428,76 @@ public class RobotHardwareService {
 
     // ======================== 运行状态 ========================
 
-    private S7PLC s7PLC;
+    private volatile S7PLC s7PLC;
+    private volatile S7PLC stopPLC,feedbackPLC;
+    private final Object pulseLock=new Object();
+    private volatile boolean feedbackRequested;
+    private long lastChannelTraceNs;
+    private static boolean socketUp(S7PLC channel) {
+        try { return channel!=null && channel.checkConnected(); }
+        catch(RuntimeException unavailable) { return false; }
+    }
+
+    public Map<String,Object> plcChannels() {
+        S7PLC main=s7PLC,feedback=feedbackPLC,stop=stopPLC;
+        Map<String,Object> state=new java.util.LinkedHashMap<>();
+        state.put("enabled",plcEnabled);
+        state.put("connected",connected.get());
+        state.put("controlSocket",socketUp(main));
+        state.put("feedbackSocket",socketUp(feedback));
+        state.put("emergencySocket",socketUp(stop));
+        state.put("feedbackRoute",feedback!=null?"feedback":main!=null?"control":"offline");
+        state.put("emergencyRoute",stop!=null?"emergency":main!=null?"control":"offline");
+        state.put("feedbackSampleMs",lastStatus.getSampledAtMs());
+        return state;
+    }
+
+    private void channelTrace(boolean changed) {
+        LocalizationTrace trace=localizationTrace;
+        if(trace==null || !trace.collectingPlc()) return;
+        long now=System.nanoTime();
+        if(!changed && now-lastChannelTraceNs<1_000_000_000L) return;
+        lastChannelTraceNs=now;
+        trace.event("plc-channels",plcChannels());
+    }
+
+    private void timing(String channel,String op,String target,long start,long end,String error) {
+        LocalizationTrace trace=localizationTrace;
+        if(trace!=null) trace.plcTiming(channel,op,target,start,end,error);
+    }
+
+    private void monitorTime(String operation,long before) {
+        timing("java","lockWait",operation,before,System.nanoTime(),null);
+    }
+
+    private S7PLC openAuxiliary(String role,int timeoutMs) {
+        S7PLC client=null;
+        try {
+            client=new S7PLC(EPlcType.S200_SMART,plcHost,plcPort,plcRack,plcSlot);
+            client.setConnectTimeout(600);
+            client.setReceiveTimeout(timeoutMs);
+            client.readInt16(ADDR_FB_SPEED);
+            log.info("[PLC] {}独立连接就绪",role);
+            return client;
+        } catch(Exception e) {
+            if(client!=null) try {client.close();} catch(Exception ignored) {}
+            log.warn("[PLC] {}独立连接不可用，使用主连接：{}",role,e.getMessage());
+            return null;
+        }
+    }
+
+    private void closeAuxiliary() {
+        S7PLC feedback=feedbackPLC,stop=stopPLC;
+        feedbackPLC=null;stopPLC=null;
+        if(feedback!=null) try {feedback.close();} catch(Exception ignored) {}
+        if(stop!=null) try {stop.close();} catch(Exception ignored) {}
+    }
     private final AtomicBoolean connected    = new AtomicBoolean(false);
     private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
     private final AtomicBoolean emergencyStopActive = new AtomicBoolean(false);
+    private final AtomicBoolean resetInProgress = new AtomicBoolean();
+    private long stopSequence;
+    private int stopsInProgress;
     private final AtomicBoolean plcFaultActive = new AtomicBoolean(false);
 
     /** 待下发指令缓冲 */
@@ -523,7 +593,22 @@ public class RobotHardwareService {
     private void ensureTicksStarted() {
         if (!ticksStarted.compareAndSet(false, true)) return;
         scheduler.scheduleAtFixedRate(this::sendTick,      100, 20, TimeUnit.MILLISECONDS);
-        scheduler.scheduleAtFixedRate(this::statusReadTick,  1,  1, TimeUnit.SECONDS);
+        // 单个轮询任务串行读取。仅长按等待模式确认时加快，第一帧反馈无需等一秒。
+        scheduler.scheduleAtFixedRate(new Runnable() {
+            private long nextRead;
+            @Override public void run() {
+                long now = System.nanoTime();
+                channelTrace(false);
+                boolean active=feedbackRequested || preSteering || straightRelease || maneuverActive.get() || lastSentRpm!=0 || (guardedJog && !manualPowered);
+                if (nextRead != 0 && now < nextRead && !active) return;
+                // One complete feedback block serves steering, mode confirmation and status.
+                if(!guardedJog && System.currentTimeMillis()-lastStatus.getSampledAtMs()>=0 &&
+                        System.currentTimeMillis()-lastStatus.getSampledAtMs()<150) return;
+                nextRead = now + TimeUnit.MILLISECONDS.toNanos(950);
+                feedbackRequested=false;
+                statusReadTick();
+            }
+        }, 200, 200, TimeUnit.MILLISECONDS);
     }
 
     @PreDestroy
@@ -571,34 +656,89 @@ public class RobotHardwareService {
 
     /** 硬件级紧急停车: 先脉冲 PLC 侧急停位, 再清除方向控制位 + 速度归零, 不经过任何缓冲 */
     public void emergencyStop() {
+        long requestedNs=System.nanoTime(),requestedEpochMs=System.currentTimeMillis();
+        long latchWait,lockStart,pulseWait=0,assertStart=0,assertEnd=0,clearStart=0,clearEnd=0;
+        long zeroStart=0,zeroEnd=0;
+        String assertError=null,clearError=null;
         manualToken.set(null);
         log.warn("🛑 紧急停车触发!");
         // 标志先置位, 不放进 try: sendTick 第一行就检查它, 置位后下一拍(≤20ms)周期下发就停了,
         // 完全不依赖下面这几次 S7 写能不能成功
-        emergencyStopActive.set(true);
+        lockStart=System.nanoTime();
+        synchronized (emergencyStopActive) {
+            latchWait=System.nanoTime()-lockStart;
+            emergencyStopActive.set(true);
+            stopSequence++;
+            stopsInProgress++;
+        }
         hasPending.set(false);
         pendingLinear = 0;
         pendingAngular = 0;
         lastCmdTimeMs.set(0);
-        long requestedNs = System.nanoTime();
-        long requestedEpochMs = System.currentTimeMillis();
         long assertedNs = 0, clearedNs = 0;
+        boolean independent=false;
         boolean writeFailed = false;
         try {
             // ⚠ 顺序不能倒过来。旧代码是先 forceStop() 那 4 次写、最后才脉冲 V1001.4,
             //   真正的硬急停排在队尾, S7 通道一忙就是几百 ms 起步。
             //   现在 V1001.4 占掉第一个往返, 脉冲的 100ms 保持期拿来做 forceStop, 不白等。
-            if (writeBit(ADDR_SYS_STOP, true)) assertedNs = System.nanoTime();
-            forceStop();                     // ② 速度/角度归零 + 方向位清零
-            Thread.sleep(100);               // ③ 脉冲保持
-            if (writeBit(ADDR_SYS_STOP, false)) clearedNs = System.nanoTime();
+            lockStart=System.nanoTime();
+            synchronized(pulseLock) {
+                pulseWait=System.nanoTime()-lockStart;
+                S7PLC dedicated=stopPLC;
+                if(plcEnabled && dedicated!=null) {
+                    try {
+                        assertStart=System.nanoTime();
+                        dedicated.writeBoolean(ADDR_SYS_STOP,true);
+                        assertedNs=assertEnd=System.nanoTime();
+                        independent=true;
+                    } catch(Exception unavailable) {
+                        assertEnd=System.nanoTime();
+                        assertError=unavailable.getClass().getSimpleName();
+                        log.warn("[PLC] 独立急停写入失败，立即通过主连接重试",unavailable);
+                    }
+                }
+                if(!independent) {
+                    try {
+                        if(writeBit(ADDR_SYS_STOP,true)) assertedNs=System.nanoTime();
+                        else writeFailed=plcEnabled;
+                    } catch(Exception e) {
+                        writeFailed=true;
+                        log.error("[PLC] 急停位置位失败，继续尝试速度归零",e);
+                    }
+                }
+                zeroStart=System.nanoTime();
+                forceStop();
+                zeroEnd=System.nanoTime();
+                Thread.sleep(100);
+                if(independent) {
+                    clearStart=System.nanoTime();
+                    try {
+                        dedicated.writeBoolean(ADDR_SYS_STOP,false);
+                        clearedNs=System.nanoTime();
+                    } catch(Exception e) { clearError=e.getClass().getSimpleName(); throw e; }
+                    finally {clearEnd=System.nanoTime();}
+                } else if(assertedNs!=0 && writeBit(ADDR_SYS_STOP,false)) clearedNs=System.nanoTime();
+            }
         } catch (Exception e) {
             writeFailed = true;
             log.error("急停失败, 请立即手动断电! {}", e.getMessage());
+        } finally {
+            synchronized (emergencyStopActive) { stopsInProgress--; }
         }
         if (localizationTrace == null) return;
         java.util.Map<String, Object> event = new java.util.LinkedHashMap<>();
+        if(assertStart!=0) timing("emergency","assert",ADDR_SYS_STOP,assertStart,assertEnd,assertError);
+        if(clearStart!=0) timing("emergency","clear",ADDR_SYS_STOP,clearStart,clearEnd,clearError);
         event.put("requestedEpochMs", requestedEpochMs);
+        event.put("latchLockWaitMs",latchWait/1e6);
+        event.put("pulseLockWaitMs",pulseWait/1e6);
+        event.put("dedicatedAssertError",assertError);
+        event.put("dedicatedClearError",clearError);
+        event.put("forceStopMs",zeroEnd==0?null:(zeroEnd-zeroStart)/1e6);
+        event.put("zeroCommandsReturnedAfterMs",zeroEnd==0?null:(zeroEnd-requestedNs)/1e6);
+        event.put("completedAfterMs",(System.nanoTime()-requestedNs)/1e6);
+        event.put("independentStopChannel",independent);
         event.put("s7AssertReturnedAfterMs", assertedNs == 0 ? null : (assertedNs - requestedNs) / 1_000_000.0);
         event.put("s7ClearReturnedAfterMs", clearedNs == 0 ? null : (clearedNs - requestedNs) / 1_000_000.0);
         event.put("writeFailed", writeFailed);
@@ -609,14 +749,31 @@ public class RobotHardwareService {
 
     /** 解除 Java 侧急停锁, 并脉冲 PLC 侧"系统启动(急停复位)"位。 */
     public void clearEmergencyStopLock() {
-        emergencyStopActive.set(false);
+        final long sequence;
+        synchronized (emergencyStopActive) {
+            if (!emergencyStopActive.get()) return;
+            if (stopsInProgress>0 || !resetInProgress.compareAndSet(false,true))
+                throw new IllegalStateException("急停或复位仍在执行，请稍后再试");
+            sequence=stopSequence;
+        }
         lastCmdTimeMs.set(0);
         hasPending.set(false);
         try {
-            pulseBit(ADDR_SYS_START, 100); // 触发 PLC 侧"系统启动(急停复位)"
+            if (!writeBit(ADDR_SYS_START,true)) throw new IllegalStateException("PLC 未连接");
+            try { Thread.sleep(100); }
+            finally {
+                if (!writeBit(ADDR_SYS_START,false)) throw new IllegalStateException("PLC 未确认复位脉冲结束");
+            }
+            synchronized (emergencyStopActive) {
+                if (sequence!=stopSequence || plcFaultActive.get() || lastStatus.isExternalStop())
+                    throw new IllegalStateException("复位期间出现新的急停或故障");
+                emergencyStopActive.set(false);
+            }
         } catch (Exception e) {
+            emergencyStopActive.set(true);
             log.error("[PLC急停] PLC 侧复位失败, 请到现场手动复位! {}", e.getMessage());
-        }
+            throw new IllegalStateException("PLC 复位失败，保持急停锁",e);
+        } finally { resetInProgress.set(false); }
         log.warn("[PLC急停] Java 侧急停锁已解除, 可重新接收 cmd_vel");
     }
 
@@ -681,6 +838,8 @@ public class RobotHardwareService {
         this.obstacleStopDistance = Math.max(0, distM);
         log.info("[PLC] 障碍物停车阈值更新: {}m (0=关闭)", this.obstacleStopDistance);
     }
+
+    int navigationSteerMode() { return steerMode; }
 
     public double getObstacleStopDistance() { return obstacleStopDistance; }
 
@@ -764,10 +923,37 @@ public class RobotHardwareService {
     }
 
     /** 自动导航倒车指令是否该拦下。fail-safe：没有新鲜里程计就不许倒 */
+    private FixedReverse fixedReverse;
+
+    static final class FixedReverse {
+        final double length;
+        private double[] origin;
+        FixedReverse(double length) { this.length=length; }
+    }
+
+    boolean allowsFixedReverse(double length) {
+        return reverseMaxRpm>0 && reverseMaxDistanceM>0 && parkingReverseMaxDistanceM>0
+                && length>0 && length<=Math.min(20.0,parkingReverseMaxDistanceM)+1e-9;
+    }
+
+    synchronized void startFixedReverse(FixedReverse leg) throws Exception {
+        if (!allowsFixedReverse(leg.length)) throw new IllegalStateException("固定入库倒车距离超限或未启用");
+        setParkingPathDirection(-1);
+        fixedReverse=leg;
+    }
+
     private boolean reverseBlocked() {
         if (reverseMaxDistanceM <= 0) return logReverseBlock("plc.reverse.max-distance-m=0，禁止自动倒车");
         if (odomMs == 0L || System.currentTimeMillis() - odomMs > 1000) {
             return logReverseBlock("/Odometry 超过 1s 没更新，量不了倒车距离");
+        }
+        if (!Double.isFinite(odomX) || !Double.isFinite(odomY)) return logReverseBlock("里程计坐标无效");
+        FixedReverse leg=fixedReverse;
+        if (leg!=null && Integer.valueOf(-1).equals(parkingPathDirection)) {
+            if (!allowsFixedReverse(leg.length)) return logReverseBlock("固定入库距离上限已调整或倒车已禁用");
+            if (leg.origin==null) leg.origin=new double[]{odomX,odomY};
+            double traveled=Math.hypot(odomX-leg.origin[0],odomY-leg.origin[1]);
+            return traveled>=leg.length && logReverseBlock(String.format("固定入库已达到本段规划距离 %.2f m",leg.length));
         }
         double[] s = reverseStartXY;
         if (s == null) {
@@ -781,14 +967,42 @@ public class RobotHardwareService {
         return false;
     }
 
+    double latticeReverseLimit() {
+        return reverseMaxRpm>0 ? Math.max(0,reverseMaxDistanceM) : 0;
+    }
+
     boolean allowsParkingReverse(double distanceM) {
-        return reverseMaxRpm > 0 && distanceM <= reverseMaxDistanceM;
+        return reverseMaxRpm > 0 && reverseMaxDistanceM > 0 && distanceM >= 0 && distanceM <= reverseMaxDistanceM + 1e-9;
     }
 
     /** Fixed-path session only. Null leaves ordinary navigation and manual control unchanged. */
     private volatile Integer parkingPathDirection;
 
-    synchronized void setParkingPathDirection(Integer direction) throws Exception {
+    private volatile boolean straightRelease;
+    synchronized void setStraightRelease(boolean value) throws Exception {
+        if(value && (!Integer.valueOf(0).equals(parkingPathDirection) || currentMode!=DriveMode.STOP || getLastRpm()!=0))
+            throw new IllegalStateException("贴墙直退必须先停稳");
+        straightRelease=value;
+    }
+
+    boolean straightReleaseReady() {
+        SteeringFeedback fb=latestSteeringFeedback();
+        return straightRelease && fb!=null && System.nanoTime()-fb.receivedNs<300_000_000L &&
+                fb.angleDeg==0 && getLastAngleDeg()==0 &&
+                (currentMode==DriveMode.STOP || currentMode==DriveMode.STRAIGHT_BACKWARD);
+    }
+
+    void setParkingPathDirection(Integer direction) throws Exception {
+        if(Thread.holdsLock(this)) { setParkingPathDirectionLocked(direction); return; }
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("setParkingPathDirection",wait);
+            setParkingPathDirectionLocked(direction);
+        }
+    }
+
+    private void setParkingPathDirectionLocked(Integer direction) throws Exception {
+        fixedReverse=null;
         parkingPathDirection = direction == null ? 0 : direction;
         hasPending.set(false);
         lastCmdTimeMs.set(0);
@@ -950,14 +1164,24 @@ public class RobotHardwareService {
 
     private void waitModeFeedback(String fbAddr, Runnable beforeDrive) throws Exception {
         if (!plcEnabled || !connected.get() || s7PLC == null) return;
-        long deadline = System.currentTimeMillis() + modeSwitchTimeoutMs;
+        long requested=System.currentTimeMillis();
+        long deadline = requested + modeSwitchTimeoutMs;
         while (true) {
             // 舵轮转到位要好几秒，期间也得续命，否则 sendTick 的机动看门狗会把这次切换当成线程卡死
             maneuverKeepaliveMs.set(System.currentTimeMillis());
             if (emergencyStopActive.get()) throw new IllegalStateException("等待模式反馈时急停触发");
             if (beforeDrive != null) beforeDrive.run();
-            byte[] fb = s7PLC.readByte(ADDR_FB_BLOCK, FB_BLOCK_LEN);
-            if (blkBit(fb, fbAddr)) return;
+            feedbackRequested=true;
+            PlcStatus sample=lastStatus;
+            long stamp=sample.getSampledAtMs(),age=System.currentTimeMillis()-stamp;
+            if(stamp>requested && age>=0 && age<300) {
+                if(sample.isFault() || sample.isExternalStop() || sample.isFaultBumper()
+                        || sample.isFaultEmergencyStop() || plcFaultActive.get())
+                    throw new IllegalStateException("切换模式期间底盘保护已触发");
+                if(sample.isStraightModeFb()==ADDR_MODE_STRAIGHT_FB.equals(fbAddr)
+                        && sample.isRotateModeFb()==ADDR_MODE_ROTATE_FB.equals(fbAddr)
+                        && sample.isLateralModeFb()==ADDR_MODE_LATERAL_FB.equals(fbAddr)) return;
+            }
             if (System.currentTimeMillis() > deadline) {
                 throw new IllegalStateException(fbAddr + " 模式反馈 " + modeSwitchTimeoutMs + "ms 未点亮，舵轮可能没转到位");
             }
@@ -1109,11 +1333,129 @@ public class RobotHardwareService {
             new java.util.concurrent.atomic.AtomicReference<>();
     private long manualPreparedNs;
     private boolean manualStarted;
+    private int manualMode=-1, manualRpm, manualAngle;
+    private boolean manualForward;
+    private volatile boolean manualPowered;
+    private long manualModeRequested;
+
+    void motionDiagnostics(Map<String,Object> row) {
+        boolean manual=manualPowered;
+        PlcStatus st=lastStatus;
+        row.put("control",manual || isTestActive()?"manual":maneuverActive.get() || pendingAutoNav || parkingPathDirection!=null?"auto":"idle/other");
+        if(maneuverActive.get()) {
+            row.put("maneuverKind",maneuverKind);
+            row.put("maneuverDirection",maneuverDir);
+        }
+        row.put("driveMode",getCurrentMode());
+        row.put("manualPowered",manual);
+        if(manual) {
+            row.put("manualMode",manualMode);
+            row.put("forwardBit",manualForward);
+        }
+        row.put("commandAngleDeg",manual?manualAngle/10.:getLastAngleDeg());
+        row.put("commandRpm",manual?manualRpm:getLastRpm());
+        row.put("stopM",getObstacleStopDistance());
+        row.put("blocked",isObstacleOverride());
+        if(st!=null && st.getSampledAtMs()>0) {
+            row.put("feedbackAgeMs",System.currentTimeMillis()-st.getSampledAtMs());
+            row.put("feedbackAngleDeg",st.getFeedbackAngleDeg());
+            row.put("feedbackRpm",st.getFeedbackMotorRpm());
+            row.put("feedbackSpeed",st.getFeedbackSpeed());
+            row.put("feedbackMode",st.isRotateModeFb()?"rotate":st.isLateralModeFb()?"lateral":st.isStraightModeFb()?"drive":"unknown");
+        }
+    }
+
+    private void traceManual(String action) {
+        if (localizationTrace == null) return;
+        Map<String,Object> data = new java.util.LinkedHashMap<>();
+        PlcStatus st = lastStatus;
+        data.put("action", action);
+        data.put("mode", manualMode);
+        data.put("powered", manualPowered);
+        data.put("angleDeg",manualAngle/10.);
+        data.put("targetRpm",manualRpm);
+        data.put("forwardBit",manualForward);
+        data.put("feedbackAgeMs", System.currentTimeMillis()-st.getSampledAtMs());
+        data.put("straight", st.isStraightModeFb());
+        data.put("rotate", st.isRotateModeFb());
+        data.put("lateral", st.isLateralModeFb());
+        data.put("rpm", st.getFeedbackMotorRpm());
+        data.put("speed", st.getFeedbackSpeed());
+        if (guardedJog) data.put("leaseRemainingMs", testHoldUntilMs.get()-System.currentTimeMillis());
+        localizationTrace.event("manual-control", data);
+    }
+
+    synchronized void selectManualMode(String mode) {
+        int word;
+        switch (mode) {
+            case "straight": word=0; break;
+            case "rotate": word=1; break;
+            case "lateral": word=2; break;
+            default: throw new IllegalArgumentException("未知底盘模式");
+        }
+        String reason = jogBlockReason();
+        if (reason != null) throw new IllegalStateException(reason);
+        if (lastStatus.getFeedbackMotorRpm()!=0 || lastStatus.getFeedbackSpeed()!=0)
+            throw new IllegalStateException("等待底盘零速后再切换模式");
+        manualToken.set(null);
+        manualStarted=false;
+        try {
+            forceStop();
+            Thread.sleep(50);
+            reason = jogBlockReason();
+            if (reason != null) throw new IllegalStateException(reason);
+            if (lastStatus.getFeedbackMotorRpm()!=0 || lastStatus.getFeedbackSpeed()!=0)
+                throw new IllegalStateException("切换前底盘未停稳");
+            writeInt16(ADDR_MODE, word);
+            traceManual("mode-request-"+mode);
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new IllegalStateException("底盘模式写入失败", e);
+        }
+    }
+
+    private boolean manualModeReady() {
+        PlcStatus st=lastStatus;
+        return st.getSampledAtMs()>manualModeRequested
+                && st.isStraightModeFb()==(manualMode==0)
+                && st.isRotateModeFb()==(manualMode==1)
+                && st.isLateralModeFb()==(manualMode==2);
+    }
+
+    // Keep speed and direction zero during a mode change. Release invalidates the token
+    // without waiting for this monitor, so a late feedback frame cannot start motion.
+    private void advanceManual(String token) {
+        if (manualMode<0) return;
+        try {
+            if (!manualModeReady()) {
+                if (manualPowered || System.currentTimeMillis()-manualModeRequested>modeSwitchTimeoutMs)
+                    throw new IllegalStateException("PLC 行驶模式未确认或已变化");
+                return;
+            }
+            if (manualPowered) return;
+            if (lastStatus.isWalking() || lastStatus.getFeedbackMotorRpm()!=0 || lastStatus.getFeedbackSpeed()!=0)
+                throw new IllegalStateException("换模式前未确认零速");
+            writeInt16(ADDR_ANGLE,manualAngle);
+            writeInt16(ADDR_SPEED,manualRpm);
+            if (!token.equals(manualToken.get()) || System.currentTimeMillis()>=testHoldUntilMs.get()
+                    || !manualModeReady() || jogPlcInterlock()!=null) throw new IllegalStateException("手动控制已停止");
+            if (!writeBit(manualForward?ADDR_FORWARD:ADDR_BACKWARD,true)) throw new IllegalStateException("PLC 方向写入失败");
+            manualPowered=true;
+            traceManual("drive");
+            manualDirection=manualMode==0?(manualForward?1:-1):0;
+        } catch (Exception e) {
+            try { stopTest(); } catch (Exception failure) { e.addSuppressed(failure); }
+            throw new IllegalStateException("手动控制停止："+e.getMessage(),e);
+        }
+    }
 
     // 预备请求不驱动车辆。松手先作废令牌，乱序到达的启动和续期都不能重新开车。
     public synchronized String prepareManual() {
         String reason = jogBlockReason();
-        if (reason != null) throw new IllegalStateException(reason);
+        if (reason != null) { traceManual(reason); throw new IllegalStateException(reason); }
+        traceManual("prepare");
         String token = java.util.UUID.randomUUID().toString();
         manualPreparedNs = System.nanoTime();
         manualStarted = false;
@@ -1129,8 +1471,10 @@ public class RobotHardwareService {
         manualStarted = true;
         try {
             runGuardedJog(direction, rpm, angle);
+            traceManual("start-"+direction+"-"+rpm);
         } catch (RuntimeException e) {
             manualToken.set(null);
+            manualStarted=false;
             throw e;
         }
     }
@@ -1140,6 +1484,7 @@ public class RobotHardwareService {
                 || System.currentTimeMillis() >= testHoldUntilMs.get() || jogPlcInterlock() != null) {
             throw new IllegalStateException("手动控制已停止");
         }
+        advanceManual(token);
         beginTest(JOG_DURATION_MS);
     }
 
@@ -1147,7 +1492,9 @@ public class RobotHardwareService {
         String current = manualToken.get();
         if (token == null || !token.equals(current) || !manualToken.compareAndSet(current, null)) return;
         synchronized (this) {
-            if (manualToken.get() == null && manualStarted && guardedJog) stopTest();
+            if (manualToken.get() == null && manualStarted && guardedJog) {
+                stopTest("release");
+            }
         }
     }
 
@@ -1204,7 +1551,7 @@ public class RobotHardwareService {
         if (reason != null) throw new IllegalStateException(reason);
         hasPending.set(false);
         pendingAutoNav = false;
-        manualDirection = "backward".equals(direction) ? -1 : 1;
+        manualDirection = 0;
         guardedJog = true;
         try {
             return runTest(direction, rpm, angle, null, null, null, true);
@@ -1361,25 +1708,43 @@ public class RobotHardwareService {
                 case "forward-left":
                 case "forward-right":
                 case "rotate-left":
-                case "rotate-right": {
+                case "rotate-right":
+                case "lateral-left":
+                case "lateral-right": {
+                    boolean lateral=code.startsWith("lateral");
+                    if (lateral && (!jog || !manualStarted)) throw new IllegalArgumentException("平移仅支持长按控制");
                     boolean rotate  = code.startsWith("rotate");
                     boolean steer   = code.startsWith("forward-");
                     // 旋转模式下 V1001.5 是"左向旋转"、V1001.6 是"右向旋转"，不再是前进/后退
-                    boolean useFwdBit = !"backward".equals(code) && !"rotate-right".equals(code);
-                    int modeWord = rotate ? 1 : 0;
+                    boolean useFwdBit = !"backward".equals(code) && !"rotate-right".equals(code) && !"lateral-right".equals(code);
+                    int modeWord = lateral ? 2 : rotate ? 1 : 0;
                     // 打舵动作强制用输入角度的绝对值定符号，免得"点左转却填了正角度"测出个右转
-                    int angleW = rotate ? 0
+                    int angleW = rotate || lateral ? 0
                             : steer ? (("forward-left".equals(code) ? -1 : 1) * Math.abs(angleTenths))
                             : angleTenths;
 
-                    beginTest(hold);
+                    // 手动启动只做零速准备，方向由首个有效续期触发。
+                    if (!jog || !manualStarted) beginTest(hold);
                     // 先归零再切模式，和 executeCommand 的模式切换流程保持一致
                     writeInt16(ADDR_SPEED, 0);
                     writeInt16(ADDR_ANGLE, 0);
                     writeBit(ADDR_FORWARD,  false);
                     writeBit(ADDR_BACKWARD, false);
                     Thread.sleep(50);
+                    if (jog && manualStarted && (manualToken.get()==null || jogPlcInterlock()!=null))
+                        throw new IllegalStateException("模式切换已取消或底盘保护已触发");
                     writeInt16(ADDR_MODE, modeWord);
+                    if (jog && manualStarted) {
+                        beginTest(hold);
+                        manualMode=modeWord;
+                        manualModeRequested=System.currentTimeMillis();
+                        manualRpm=rpm;
+                        manualAngle=angleW;
+                        manualForward=useFwdBit;
+                        manualPowered=false;
+                        message="等待 PLC 确认行驶模式";
+                        break;
+                    }
                     Thread.sleep(30);
                     if (jog && ((manualStarted && manualToken.get() == null) || System.currentTimeMillis() >= testHoldUntilMs.get() || jogPlcInterlock() != null)) {
                         throw new IllegalStateException("点动前底盘状态已变化");
@@ -1387,6 +1752,15 @@ public class RobotHardwareService {
                     writeInt16(ADDR_ANGLE, angleW);
                     writeInt16(ADDR_SPEED, rpm);
                     writeBit(useFwdBit ? ADDR_FORWARD : ADDR_BACKWARD, true);
+                    if(localizationTrace!=null) {
+                        Map<String,Object> trace=new java.util.LinkedHashMap<>();
+                        trace.put("action","direct-command");
+                        trace.put("mode",modeWord);
+                        trace.put("targetRpm",rpm);
+                        trace.put("angleDeg",angleW/10.);
+                        trace.put("forwardBit",useFwdBit);
+                        localizationTrace.event("manual-control",trace);
+                    }
 
                     regs.add(reg(ADDR_MODE,  "模式", modeWord + (rotate ? " (原地旋转)" : " (直行)")));
                     regs.add(reg(ADDR_SPEED, "速度", rpm + " r/min"));
@@ -1519,16 +1893,26 @@ public class RobotHardwareService {
 
     /** 点动收尾：停车 + 把模式字复位成直行，别把 PLC 留在旋转模式下给下一次自动导航 */
     private synchronized void stopTest() throws Exception {
+        stopTest(null);
+    }
+
+    private synchronized void stopTest(String cause) throws Exception {
         testSimTwist = null;   // 必须先清，否则窗口刚关 sendTick 可能再补一拍把速度写回去
         forceStop();
         writeInt16(ADDR_MODE, 0);
         if (guardedJog) {
+            String reason = jogPlcInterlock();
+            traceManual(cause != null ? cause : reason != null ? reason :
+                    manualPowered && !manualModeReady() ? "mode-feedback-lost" :
+                    System.currentTimeMillis() >= testHoldUntilMs.get() ? "heartbeat-timeout" : "stop");
             manualToken.set(null);
             manualStarted = false;
             hasPending.set(false);
         }
         testHoldUntilMs.set(0);
         guardedJog = false;
+        manualMode=-1;
+        manualPowered=false;
         manualDirection = 0;
     }
 
@@ -1622,19 +2006,11 @@ public class RobotHardwareService {
     private double readSteerFeedbackDeg() {
         if (!plcEnabled || !connected.get() || s7PLC == null) return Double.NaN;
         SteeringFeedback sample = steeringFeedback;
-        if (sample == null || System.nanoTime() - sample.receivedNs >= Math.max(20, steerFeedbackIntervalMs) * 1_000_000L) {
-            try {
-                long readStarted = System.nanoTime();
-                byte[] fb = s7PLC.readByte(ADDR_FB_BLOCK, FB_BLOCK_LEN);
-                tracePlcFeedback(fb, readStarted, "steer-feedback");
-                if (fb == null || fb.length < FB_BLOCK_LEN) return Double.NaN;
-                sample = new SteeringFeedback(blkWord(fb, ADDR_FB_ANGLE) / 10.0, readStarted);
-                steeringFeedback = sample;
-            } catch (Exception e) {
-                log.debug("[转角反馈] 读取失败: {}", e.getMessage());
-                return Double.NaN;
-            }
-        }
+        // Only the feedback worker performs periodic reads. Never block a
+        // velocity write or an emergency assertion waiting for a steering read.
+        long age=sample==null?Long.MAX_VALUE:System.nanoTime()-sample.receivedNs;
+        if(age>=Math.max(20,steerFeedbackIntervalMs)*1_000_000L) feedbackRequested=true;
+        if(sample==null || age<0 || age>=300_000_000L) return Double.NaN;
         return sample.angleDeg;
     }
     public double getMinObstacleDistance(){ return minObstacleDistance; }
@@ -1665,7 +2041,7 @@ public class RobotHardwareService {
             if (guardedJog) {
                 hasPending.set(false);
                 synchronized (this) {
-                    if (guardedJog && ((manualStarted && manualToken.get() == null) || System.currentTimeMillis() >= testHoldUntilMs.get()
+                    if (guardedJog && ((manualPowered && !manualModeReady()) || (manualStarted && manualToken.get() == null) || System.currentTimeMillis() >= testHoldUntilMs.get()
                             || jogPlcInterlock() != null)) {
                         stopTest();
                     }
@@ -1712,13 +2088,6 @@ public class RobotHardwareService {
             if (!hasPending.get()) return;
             hasPending.set(false);
             PlcCommand cmd = twistToPlcCommand(pendingLinear, pendingAngular, pendingAutoNav);
-            if (cmd.automatic) {
-                if (cmd.mode == DriveMode.STRAIGHT_BACKWARD && reverseBlocked()) {
-                    if (currentMode != DriveMode.STOP) forceStop();
-                    return;
-                }
-
-            }
             if (allowsParkingVelocity(cmd.linear, cmd.automatic)) executeCommand(cmd);
 
         } catch (Exception e) {
@@ -1740,6 +2109,7 @@ public class RobotHardwareService {
     // Retain the last powered direction across zero commands and watchdog stops.
     private DriveMode powered = DriveMode.STOP;
     private final ShiftGate shift = new ShiftGate();
+    private long shiftStoppedMs;
 
     static final class ShiftGate {
         private long since = -1, last = -1;
@@ -1760,9 +2130,12 @@ public class RobotHardwareService {
         if (currentMode != DriveMode.STOP) forceStop();
         if (!isPlcWritable()) { shift.reset(); return true; }
         try {
-            byte[] block = s7PLC.readByte(ADDR_FB_BLOCK, FB_BLOCK_LEN);
-            int motor = blkWord(block, ADDR_FB_MOTOR_RPM);
-            if (shift.ready(System.nanoTime() / 1000000L, motor, shiftStopRpm, shiftHoldMs)) {
+            feedbackRequested=true;
+            PlcStatus sample=lastStatus;
+            long age=System.currentTimeMillis()-sample.getSampledAtMs();
+            if(age<0 || age>=300 || sample.getSampledAtMs()<=shiftStoppedMs) {shift.reset();return true;}
+            int motor=sample.getFeedbackMotorRpm();
+            if (shift.ready(sample.getSampledAtMs(), motor, shiftStopRpm, shiftHoldMs)) {
                 shift.reset();
                 powered = DriveMode.STOP;
                 return false;
@@ -1840,13 +2213,33 @@ public class RobotHardwareService {
      *
      * 起步打舵不在锁里 sleep 等：每拍(20ms)进来查一次，没到位就 return，急停照样能插进来。
      */
-    private synchronized void executeCommand(PlcCommand cmd) throws Exception {
+    private void executeCommand(PlcCommand cmd) throws Exception {
+        if(Thread.holdsLock(this)) { executeCommandLocked(cmd); return; }
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("executeCommand",wait);
+            executeCommandLocked(cmd);
+        }
+    }
+
+    private void executeCommandLocked(PlcCommand cmd) throws Exception {
         if (guardedJog) return;
+        if(cmd.mode!=DriveMode.STOP && (plcFaultActive.get() || emergencyStopActive.get())) return;
         if (cmd.automatic && !isTestActive() && obstacleBlocksAutoNav()) {
             stopBlockedNavigation();
             return;
         }
         if (!allowsParkingVelocity(cmd.linear, cmd.automatic)) return;
+        if(straightRelease && cmd.mode!=DriveMode.STOP &&
+                (!cmd.automatic || cmd.mode!=DriveMode.STRAIGHT_BACKWARD || cmd.angleDeg!=0 || !straightReleaseReady())) {
+            forceStop();
+            return;
+        }
+        // Check under the same lock as direction/leg changes, immediately before PLC execution.
+        if (cmd.automatic && cmd.mode==DriveMode.STRAIGHT_BACKWARD && reverseBlocked()) {
+            if (currentMode!=DriveMode.STOP) forceStop();
+            return;
+        }
         if (cmd.automatic && preSteering && currentMode!=DriveMode.STOP
                 && cmd.mode!=DriveMode.STOP) {
             if (directionGate.holdTarget(System.nanoTime()/1_000_000L,cmd.mode!=currentMode,
@@ -1928,6 +2321,15 @@ public class RobotHardwareService {
         // 行驶中舵角没跟上：限速，别按错的角度多走一大段
         int targetRpm = cmd.rpm;
         double fbNow = readSteerFeedbackDeg();
+        // A synchronous S7 read may have reported a fault or spanned a stop.
+        // Never let the command computed before that read restart the chassis.
+        if(plcFaultActive.get() || emergencyStopActive.get() ||
+                (cmd.automatic && plcEnabled && !Double.isFinite(fbNow)) ||
+                (cmd.automatic && (lastStatus.isExternalStop() || obstacleBlocksAutoNav()
+                        || straightRelease && !straightReleaseReady()))) {
+            forceStop();
+            return;
+        }
         if (!Double.isNaN(fbNow) && Math.abs(fbNow - cmd.angleDeg) > steerSlowErrorDeg) {
             targetRpm = Math.min(targetRpm, steerSlowRpm);
         }
@@ -2045,7 +2447,16 @@ public class RobotHardwareService {
     }
 
     /** 强制停车: 速度清零 + 方向控制位关闭(不改变模式字) */
-    private synchronized void forceStop() throws Exception {
+    private void forceStop() throws Exception {
+        if(Thread.holdsLock(this)) { forceStopLocked(); return; }
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("forceStop",wait);
+            forceStopLocked();
+        }
+    }
+
+    private void forceStopLocked() throws Exception {
         shift.reset();
         directionGate.reset();
         preSteering = false;
@@ -2053,6 +2464,7 @@ public class RobotHardwareService {
         writeInt16(ADDR_ANGLE, 0);
         writeBit(ADDR_FORWARD, false);
         writeBit(ADDR_BACKWARD, false);
+        shiftStoppedMs=System.currentTimeMillis();
         currentMode         = DriveMode.STOP;
         lastSentRpm         = 0;
         lastSentAngleTenths = 0;
@@ -2087,80 +2499,102 @@ public class RobotHardwareService {
             // 全部反馈点位一次连续区读拿回来(见 ADDR_FB_BLOCK 处的说明)。
             // 读失败时整拍放弃, lastStatus 保留上一次的值 —— 比逐点读那样个别点位
             // 静默回 0/false、前端看到一堆假零要好
+            long sampleStartedMs = System.currentTimeMillis();
             long readStarted = System.nanoTime();
-            byte[] fb = s7PLC.readByte(ADDR_FB_BLOCK, FB_BLOCK_LEN);
-            if (fb == null || fb.length < FB_BLOCK_LEN) return;
-            tracePlcFeedback(fb, readStarted, "status-poll");
-
-            PlcStatus st = new PlcStatus();
-            st.setSampledAtMs(System.currentTimeMillis());
-            st.setConnected(connected.get());
-            st.setMode(currentMode.name());
-            st.setRpm(lastSentRpm);
-            st.setAngleDeg(lastSentAngleTenths / 10.0);
-
-            st.setFeedbackSpeed(blkWord(fb, ADDR_FB_SPEED));
-            st.setFeedbackMotorRpm(blkWord(fb, ADDR_FB_MOTOR_RPM));
-            st.setFeedbackAngleDeg(blkWord(fb, ADDR_FB_ANGLE) / 10.0);
-            steeringFeedback = new SteeringFeedback(st.getFeedbackAngleDeg(), readStarted);
-            st.setBattery(blkWord(fb, ADDR_FB_BATTERY));
-
-            long rawPos = blkDword(fb, ADDR_FB_REAR_L_POS);
-            st.setRearLeftWheelRaw(rawPos);
-            st.setRearLeftWheelDistM(encoderDistanceM(rawPos));
-
-            st.setScreenManualMode(blkBit(fb, ADDR_MODE_MANUAL_FB));
-            st.setStraightModeFb(blkBit(fb, ADDR_MODE_STRAIGHT_FB));
-            st.setRotateModeFb(blkBit(fb, ADDR_MODE_ROTATE_FB));
-            st.setLateralModeFb(blkBit(fb, ADDR_MODE_LATERAL_FB));
-
-            st.setHoming(blkBit(fb, ADDR_HOMING));
-            st.setHomed(blkBit(fb, ADDR_HOMED));
-            st.setSystemStarted(blkBit(fb, ADDR_SYS_STARTED));
-            st.setWalking(blkBit(fb, ADDR_WALKING));
-            st.setFault(blkBit(fb, ADDR_FAULT));
-            st.setRemoteMode(blkBit(fb, ADDR_REMOTE_MODE));
-            st.setUpperComputerMode(blkBit(fb, ADDR_UPPER_MODE));
-
-            st.setSteerNotHomed(blkBit(fb, ADDR_STEER_NOT_HOMED));
-            st.setScreenManualActive(blkBit(fb, ADDR_SCREEN_MANUAL));
-            st.setSteerHoming(blkBit(fb, ADDR_STEER_HOMING));
-            st.setLowBattery(blkBit(fb, ADDR_LOW_BATTERY));
-            st.setExternalStop(blkBit(fb, ADDR_EXT_STOP));
-
-            boolean faultEstop  = blkBit(fb, ADDR_FAULT_ESTOP);
-            boolean faultBumper = blkBit(fb, ADDR_FAULT_BUMPER);
-            boolean faultHoming = blkBit(fb, ADDR_FAULT_HOMING_TIMEOUT);
-            boolean faultDrive  = blkBit(fb, ADDR_FAULT_DRIVE_MOTOR);
-            boolean faultSteer  = blkBit(fb, ADDR_FAULT_STEER_MOTOR);
-            boolean faultCan    = blkBit(fb, ADDR_FAULT_CAN);
-            st.setFaultEmergencyStop(faultEstop);
-            st.setFaultBumper(faultBumper);
-            st.setFaultHomingTimeout(faultHoming);
-            st.setFaultDriveMotor(faultDrive);
-            st.setFaultSteerMotor(faultSteer);
-            st.setFaultCan(faultCan);
-
-            st.setObstacleDistance(minObstacleDistance > 1e6 ? -1 : minObstacleDistance);
-            st.setObstacleOverride(obstacleOverride);
-            st.setEmergencyStopActive(emergencyStopActive.get());
-
-            boolean anyFault = st.isFault() || faultEstop || faultBumper || faultHoming
-                    || faultDrive || faultSteer || faultCan;
-            if (anyFault != plcFaultActive.get()) {
-                plcFaultActive.set(anyFault);
-                if (anyFault) {
-                    log.warn("⚠ [PLC故障] 检测到故障位, 停止下发 cmd_vel, 请到现场确认并复位");
-                    try { forceStop(); } catch (Exception ignored) {}
-                } else {
-                    log.info("✅ [PLC故障] 故障位已清除, 恢复 cmd_vel 转发");
-                }
+            S7PLC owner=s7PLC,reader=feedbackPLC;
+            if(reader==null) reader=owner;
+            byte[] fb;
+            String error=null;
+            try {
+                fb=reader.readByte(ADDR_FB_BLOCK,FB_BLOCK_LEN);
+                if(fb==null || fb.length<FB_BLOCK_LEN) error="shortRead";
+            } catch(Exception e) { error=e.getClass().getSimpleName(); throw e; }
+            finally { timing(reader==owner?"control":"feedback","read",ADDR_FB_BLOCK,readStarted,System.nanoTime(),error); }
+            long elapsed=(System.nanoTime()-readStarted)/1_000_000L;
+            if(elapsed>=200) log.warn("[PLC] S7 反馈读取耗时 {} ms，独立连接={}",elapsed,reader!=owner);
+            if(fb==null || fb.length<FB_BLOCK_LEN) return;
+            tracePlcFeedback(fb,readStarted,reader==owner?"status-poll":"feedback-channel");
+            long wait=System.nanoTime();
+            synchronized(this) {
+                monitorTime("applyFeedback",wait);
+                if(connected.get() && owner==s7PLC && (reader==owner || reader==feedbackPLC))
+                    acceptFeedback(fb,sampleStartedMs,readStarted);
             }
-
-            lastStatus = st;
         } catch (Exception e) {
-            log.trace("状态读取失败: {}", e.getMessage());
+            log.warn("[PLC] 反馈读取失败，保留原采样时间：{}",e.getMessage());
         }
+    }
+
+    private long newestFeedbackNs=Long.MIN_VALUE;
+    private synchronized void acceptFeedback(byte[] fb,long sampleStartedMs,long readStarted) {
+        if(readStarted<=newestFeedbackNs) return;
+        newestFeedbackNs=readStarted;
+        PlcStatus st = new PlcStatus();
+        st.setSampledAtMs(sampleStartedMs);
+        st.setConnected(connected.get());
+        st.setMode(currentMode.name());
+        st.setRpm(lastSentRpm);
+        st.setAngleDeg(lastSentAngleTenths / 10.0);
+
+        st.setFeedbackSpeed(blkWord(fb, ADDR_FB_SPEED));
+        st.setFeedbackMotorRpm(blkWord(fb, ADDR_FB_MOTOR_RPM));
+        st.setFeedbackAngleDeg(blkWord(fb, ADDR_FB_ANGLE) / 10.0);
+        steeringFeedback = new SteeringFeedback(st.getFeedbackAngleDeg(), readStarted);
+        st.setBattery(blkWord(fb, ADDR_FB_BATTERY));
+
+        long rawPos = blkDword(fb, ADDR_FB_REAR_L_POS);
+        st.setRearLeftWheelRaw(rawPos);
+        st.setRearLeftWheelDistM(encoderDistanceM(rawPos));
+
+        st.setScreenManualMode(blkBit(fb, ADDR_MODE_MANUAL_FB));
+        st.setStraightModeFb(blkBit(fb, ADDR_MODE_STRAIGHT_FB));
+        st.setRotateModeFb(blkBit(fb, ADDR_MODE_ROTATE_FB));
+        st.setLateralModeFb(blkBit(fb, ADDR_MODE_LATERAL_FB));
+
+        st.setHoming(blkBit(fb, ADDR_HOMING));
+        st.setHomed(blkBit(fb, ADDR_HOMED));
+        st.setSystemStarted(blkBit(fb, ADDR_SYS_STARTED));
+        st.setWalking(blkBit(fb, ADDR_WALKING));
+        st.setFault(blkBit(fb, ADDR_FAULT));
+        st.setRemoteMode(blkBit(fb, ADDR_REMOTE_MODE));
+        st.setUpperComputerMode(blkBit(fb, ADDR_UPPER_MODE));
+
+        st.setSteerNotHomed(blkBit(fb, ADDR_STEER_NOT_HOMED));
+        st.setScreenManualActive(blkBit(fb, ADDR_SCREEN_MANUAL));
+        st.setSteerHoming(blkBit(fb, ADDR_STEER_HOMING));
+        st.setLowBattery(blkBit(fb, ADDR_LOW_BATTERY));
+        st.setExternalStop(blkBit(fb, ADDR_EXT_STOP));
+
+        boolean faultEstop  = blkBit(fb, ADDR_FAULT_ESTOP);
+        boolean faultBumper = blkBit(fb, ADDR_FAULT_BUMPER);
+        boolean faultHoming = blkBit(fb, ADDR_FAULT_HOMING_TIMEOUT);
+        boolean faultDrive  = blkBit(fb, ADDR_FAULT_DRIVE_MOTOR);
+        boolean faultSteer  = blkBit(fb, ADDR_FAULT_STEER_MOTOR);
+        boolean faultCan    = blkBit(fb, ADDR_FAULT_CAN);
+        st.setFaultEmergencyStop(faultEstop);
+        st.setFaultBumper(faultBumper);
+        st.setFaultHomingTimeout(faultHoming);
+        st.setFaultDriveMotor(faultDrive);
+        st.setFaultSteerMotor(faultSteer);
+        st.setFaultCan(faultCan);
+
+        st.setObstacleDistance(minObstacleDistance > 1e6 ? -1 : minObstacleDistance);
+        st.setObstacleOverride(obstacleOverride);
+        st.setEmergencyStopActive(emergencyStopActive.get());
+
+        boolean anyFault = st.isFault() || faultEstop || faultBumper || faultHoming
+                || faultDrive || faultSteer || faultCan;
+        if (anyFault != plcFaultActive.get()) {
+            plcFaultActive.set(anyFault);
+            if (anyFault) {
+                log.warn("⚠ [PLC故障] 检测到故障位, 停止下发 cmd_vel, 请到现场确认并复位");
+                try { forceStop(); } catch (Exception ignored) {}
+            } else {
+                log.info("✅ [PLC故障] 故障位已清除, 恢复 cmd_vel 转发");
+            }
+        }
+
+        lastStatus = st;
     }
 
     // ======================== PLC 连接管理 ========================
@@ -2177,7 +2611,10 @@ public class RobotHardwareService {
             // 这里改用一次真实读当探针：读得到才算连上，顺带把 rack/slot 配错、地址无权限这类问题
             // 一起在"连接"这一步暴露掉，而不是留到第一次下发指令时才炸。
             s7PLC.readInt16(ADDR_FB_SPEED);
+            stopPLC=openAuxiliary("急停",300);
+            feedbackPLC=openAuxiliary("反馈",500);
             connected.set(true);
+            channelTrace(true);
             log.info("✅ [PLC] 连接成功: {}:{} rack={} slot={} (探针读 {} 通过)",
                     plcHost, plcPort, plcRack, plcSlot, ADDR_FB_SPEED);
         } catch (Exception e) {
@@ -2192,12 +2629,15 @@ public class RobotHardwareService {
     }
 
     private synchronized void disconnectPlc() {
+        connected.set(false);
+        closeAuxiliary();
         steeringFeedback = null;
         lastStatus = new PlcStatus();
         if (s7PLC == null) return;
         try { s7PLC.close(); } catch (Exception ignored) {}
         s7PLC = null;
         connected.set(false);
+        channelTrace(true);
     }
 
     private void tryReconnect() {
@@ -2213,7 +2653,21 @@ public class RobotHardwareService {
 
     // ======================== S7 底层读写(基于 S7PLC) ========================
 
-    private synchronized void writeInt16(String address, int value) throws Exception {
+    private void logSlowWrite(String address,long started) {
+        long elapsed=(System.nanoTime()-started)/1_000_000L;
+        if(elapsed>=200) log.warn("[PLC] S7 写入耗时 {} ms，地址 {}",elapsed,address);
+    }
+
+    private void writeInt16(String address, int value) throws Exception {
+        if(Thread.holdsLock(this)) { writeInt16Locked(address,value); return; }
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("writeInt16",wait);
+            writeInt16Locked(address,value);
+        }
+    }
+
+    private void writeInt16Locked(String address, int value) throws Exception {
         if (!plcEnabled) {
             log.trace("[PLC调试] {} = {}", address, value);
             return;
@@ -2224,7 +2678,16 @@ public class RobotHardwareService {
         }
         if (value > Short.MAX_VALUE) value = Short.MAX_VALUE;
         if (value < Short.MIN_VALUE) value = Short.MIN_VALUE;
-        s7PLC.writeInt16(address, (short) value);
+        if(emergencyStopActive.get() && ADDR_SPEED.equals(address) && value!=0)
+            throw new IllegalStateException("急停锁禁止速度写入");
+        long started=System.nanoTime();
+        String error=null;
+        try { s7PLC.writeInt16(address,(short)value); }
+        catch(Exception e) {error=e.getClass().getSimpleName(); throw e;}
+        finally {
+            timing("control","writeInt16",address,started,System.nanoTime(),error);
+            logSlowWrite(address,started);
+        }
         lastWrittenValue.put(address, value);
         lastWrittenMs.put(address, System.currentTimeMillis());
     }
@@ -2241,7 +2704,16 @@ public class RobotHardwareService {
     @Value("${plc.write.refresh-ms:200}")
     private volatile long writeRefreshMs;
 
-    private synchronized void writeInt16Periodic(String address, int value) throws Exception {
+    private void writeInt16Periodic(String address, int value) throws Exception {
+        if(Thread.holdsLock(this)) { writeInt16PeriodicLocked(address,value); return; }
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("writeInt16Periodic",wait);
+            writeInt16PeriodicLocked(address,value);
+        }
+    }
+
+    private void writeInt16PeriodicLocked(String address, int value) throws Exception {
         Integer last = lastWrittenValue.get(address);
         Long lastMs  = lastWrittenMs.get(address);
         if (writeRefreshMs > 0 && last != null && last == value && lastMs != null
@@ -2251,13 +2723,31 @@ public class RobotHardwareService {
         writeInt16(address, value);
     }
 
-    private synchronized boolean writeBit(String address, boolean value) throws Exception {
+    private boolean writeBit(String address, boolean value) throws Exception {
+        if(Thread.holdsLock(this)) return writeBitLocked(address,value);
+        long wait=System.nanoTime();
+        synchronized(this) {
+            monitorTime("writeBit",wait);
+            return writeBitLocked(address,value);
+        }
+    }
+
+    private boolean writeBitLocked(String address, boolean value) throws Exception {
         if (!plcEnabled) {
             log.trace("[PLC调试] {} = {}", address, value);
             return false;
         }
         if (!connected.get() || s7PLC == null) return false;
-        s7PLC.writeBoolean(address, value);
+        if(emergencyStopActive.get() && value && (ADDR_FORWARD.equals(address) || ADDR_BACKWARD.equals(address)))
+            throw new IllegalStateException("急停锁禁止方向启动");
+        long started=System.nanoTime();
+        String error=null;
+        try { s7PLC.writeBoolean(address,value); }
+        catch(Exception e) {error=e.getClass().getSimpleName(); throw e;}
+        finally {
+            timing("control","writeBit",address,started,System.nanoTime(),error);
+            logSlowWrite(address,started);
+        }
         return true;
     }
 

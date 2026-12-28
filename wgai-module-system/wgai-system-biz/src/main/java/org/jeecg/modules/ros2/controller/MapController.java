@@ -17,6 +17,7 @@ import com.google.gson.Gson;
 import org.jeecg.modules.ros2.model.DemoRoute;
 import org.jeecg.modules.ros2.model.ParkingBay;
 import org.jeecg.modules.ros2.service.ParkingPreview;
+import org.jeecg.modules.ros2.service.ParkingBoxPlanner;
 import org.jeecg.modules.ros2.service.ManeuverService;
 import org.jeecg.modules.ros2.service.ObstacleGuardService;
 import org.jeecg.modules.ros2.service.ParkingRouteStore;
@@ -149,8 +150,13 @@ public class MapController {
      * Smac 最小转弯半径 = 左右满舵半径较大值 × 本系数。
      * 按车的物理极限去规划，RPP 跟踪时就没有任何舵角余量纠偏，弯道一偏就压线；留 20% 给控制器。
      */
+    @Value("${ros.nav2.state-lattice-enabled:true}")
+    private boolean stateLatticeEnabled;
+
+    public boolean stateLatticeEnabled() { return stateLatticeEnabled; }
+
     @Value("${ros.nav2.turn-radius-factor:1.2}")
-    private double turnRadiusFactor;
+    private double turnRadiusFactor=1.2;
 
     // Nav2 only sees translation. Its fallback must cover Java's motion window and bounded steering pause.
     @Value("${ros.nav2.progress-allowance-s:32.0}")
@@ -211,6 +217,15 @@ public class MapController {
     private double yawGoalTolerance;
 
     /** ManeuverService 发目标前的车身预检查要用同一个外扩，口径不一致就会出现"预检查说放得下、Smac 说不行" */
+    /** Same centimetre value for GridBased, lattice primitives and Java-generated motion. */
+    public double navigationTurnRadiusM() {
+        double physical=obstacleGuardService.planningRadiusM();
+        double radius=physical*turnRadiusFactor;
+        if(!Double.isFinite(radius) || !(physical>0) || turnRadiusFactor<1 || radius>50)
+            throw new IllegalArgumentException("转向标定或 ros.nav2.turn-radius-factor 无效，规划半径不得小于标定半径");
+        return Math.ceil(radius*100-1e-10)/100;
+    }
+
     public double getGlobalFootprintPadding() { return globalFootprintPadding; }
 
     // ===================== 运行状态 =====================
@@ -469,6 +484,17 @@ public class MapController {
     }
 
     // ===================== Nav2 服务状态 =====================
+
+    private final org.jeecg.modules.ros2.service.LatticeHealth latticeHealth =
+            new org.jeecg.modules.ros2.service.LatticeHealth();
+
+    @GetMapping("/lattice-health")
+    @ApiOperation("检查 State Lattice 安装与当前规划器参数，不发起导航或试算")
+    public Result<Map<String,Object>> latticeHealth(
+            @org.springframework.web.bind.annotation.RequestParam(name="refresh", defaultValue="false") boolean refresh) {
+        return Result.OK(latticeHealth.read(ros2BridgeService,stateLatticeEnabled,
+                Paths.get(NAV2_PARAMS_PATH).resolveSibling("agv_state_lattice.json"),refresh));
+    }
 
     @GetMapping("/nav2-status")
     @ApiOperation("查询 Nav2 运行状态(兼容 launch 脚本和 systemd 两种启动方式)")
@@ -820,11 +846,21 @@ public class MapController {
         double steerCx = obstacleGuardService.getSteerCenterX();
         double steerCy = obstacleGuardService.getSteerCenterY();
         String footprint = navFootprint(steerCx, steerCy);
-        double minTurnRadius = obstacleGuardService.planningRadiusM() * turnRadiusFactor;
+        double minTurnRadius = navigationTurnRadiusM();
         log.info("[nav2参数] base_link = body + ({}, {}), footprint={}, Smac 最小转弯半径={}m",
                 String.format("%.2f", steerCx), String.format("%.2f", steerCy), footprint,
-                String.format("%.2f", minTurnRadius));
+                String.format(java.util.Locale.ROOT,"%.2f", minTurnRadius));
 
+        String lattice=stateLatticeEnabled ? org.jeecg.modules.ros2.service.LatticePrimitives.install(
+                Paths.get(filePath).toAbsolutePath().getParent(),minTurnRadius,planningTimeS,
+                reversePenalty,changePenalty,nonStraightPenalty) : "";
+        if (stateLatticeEnabled) {
+            ManeuverService service=demoManeuvers==null || mapYamlPath==null || mapYamlPath.isEmpty()?null:demoManeuvers.getObject();
+            double turn=service==null?Math.max(.50,globalFootprintPadding):service.latticeTurnMargin(globalFootprintPadding);
+            double shift=service==null?.30:service.latticeShiftMargin();
+            lattice+="      shift_margin_m: "+shift+"\n      turn_margin_m: "+turn+"\n";
+            lattice+="      reverse_limit_m: "+(service==null?2.0:service.latticeReverseLimit())+"\n";
+        }
         String content = "# Nav2 参数 - 由 Java MapController 生成,适配 fast_lio(雷达无关,支持 Unitree L1 / Livox Mid360 等)\n"
                 + "# 生成时间: " + new java.util.Date() + "\n"
                 + "# 注意:修改后需重启 Nav2 才生效(systemctl restart robot-nav 或 重启 launch)\n"
@@ -1060,7 +1096,8 @@ public class MapController {
                 + "planner_server:\n"
                 + "  ros__parameters:\n"
                 + "    use_sim_time: false\n"
-                + "    planner_plugins: [GridBased]\n"
+                + (stateLatticeEnabled ? "    planner_plugins: [GridBased, ManeuverLattice]\n" : "    planner_plugins: [GridBased]\n")
+                + lattice
                 + "    GridBased:\n"
                 + "      plugin: nav2_smac_planner/SmacPlannerHybrid\n"
                 + "      tolerance: 0.5\n"
@@ -1073,7 +1110,7 @@ public class MapController {
                 + "      max_planning_time: " + planningTimeS + "\n"
                 // = 左右满舵半径较大值 × ros.nav2.turn-radius-factor，参考点是 base_link(转向中心)。
                 // 现场若发现规划出的弯车实际打不过来, 调 factor 或重新标定等效轴距, 不要去动 footprint。
-                + "      minimum_turning_radius: " + String.format("%.2f", minTurnRadius) + "\n"
+                + "      minimum_turning_radius: " + String.format(java.util.Locale.ROOT,"%.2f", minTurnRadius) + "\n"
                 // REEDS_SHEPP 允许倒车, 和 RPP 的 allow_reversing:true 对齐 ——
                 // 这台车不能原地掉头, 不许倒车的话死胡同里只能规划失败
                 + "      motion_model_for_search: REEDS_SHEPP\n"
@@ -1673,6 +1710,25 @@ public class MapController {
     public Map<String, Object> navigationGeometrySnapshot() {
         Map<String, Object> result = new java.util.LinkedHashMap<>();
         result.put("javaFootprint", navFootprint(ObstacleGuardService.CHASSIS_X, ObstacleGuardService.CHASSIS_Y));
+        if (demoManeuvers!=null) {
+            ManeuverService service=demoManeuvers.getObject();
+            result.put("javaReverseLimitM",service.latticeReverseLimit());
+            result.put("javaSteerMode",service.navigationSteerMode());
+            result.put("javaRadarStopM",service.radarStopDistanceM());
+            result.put("javaRadarCorridorMarginM",service.radarCorridorMarginM());
+            result.put("javaShiftMarginM",service.latticeShiftMargin());
+            result.put("javaTurnMarginM",service.latticeTurnMargin(globalFootprintPadding));
+        }
+        if(obstacleGuardService!=null) {
+            result.put("calibratedSteering",obstacleGuardService.calibratedSteering());
+            result.put("wheelbaseM",obstacleGuardService.getWheelbaseM());
+            result.put("left25M",obstacleGuardService.steeringRadiusM(-25));
+            result.put("right25M",obstacleGuardService.steeringRadiusM(25));
+            result.put("left45M",obstacleGuardService.steeringRadiusM(-45));
+            result.put("right45M",obstacleGuardService.steeringRadiusM(45));
+            result.put("turnRadiusFactor",turnRadiusFactor);
+            result.put("javaPlanningRadiusM",navigationTurnRadiusM());
+        }
         result.put("javaBaseLinkXM", ObstacleGuardService.CHASSIS_X);
         result.put("javaBaseLinkYM", ObstacleGuardService.CHASSIS_Y);
         result.put("javaBodyLengthM", ObstacleGuardService.FOOTPRINT_FRONT_M - ObstacleGuardService.FOOTPRINT_BACK_M);
@@ -1680,7 +1736,9 @@ public class MapController {
         try (java.util.stream.Stream<String> lines = Files.lines(Paths.get(NAV2_PARAMS_PATH), StandardCharsets.UTF_8)) {
             result.put("nav2YamlOnDisk", lines.limit(2000).map(String::trim)
                     .filter(line -> line.startsWith("footprint:") || line.startsWith("footprint_padding:")
-                            || line.startsWith("movement_time_allowance:") || line.startsWith("planner_plugins:")
+                            || line.startsWith("reverse_limit_m:") || line.startsWith("shift_margin_m:") || line.startsWith("turn_margin_m:")
+                            || line.contains("SmacPlannerLattice") || line.startsWith("lattice_filepath:") || line.startsWith("movement_time_allowance:") || line.startsWith("planner_plugins:")
+                            || line.startsWith("rotation_penalty:") || line.startsWith("analytic_expansion_max_length:") || line.startsWith("tolerance:")
                             || line.startsWith("max_planning_time:") || line.startsWith("minimum_turning_radius:") || line.startsWith("downsample_costmap:")
                             || line.startsWith("use_collision_detection:") || line.startsWith("default_nav_to_pose_bt_xml:"))
                     .collect(java.util.stream.Collectors.toList()));
@@ -1754,6 +1812,25 @@ public class MapController {
         return Paths.get(MAP_DIR);
     }
 
+    public synchronized Map<String,Object> recognizeParking(ParkingBoxPlanner request) throws IOException {
+        DemoRoute.validateMapName(request.mapName);
+        if (!request.mapName.equals(currentMapName())) throw new IllegalArgumentException("请重新加载车位所属地图");
+        StaticGrid g=loadStaticGrid(request.mapName,true);
+        if (g==null) throw new IllegalArgumentException("无法读取当前地图");
+        ManeuverService service=demoManeuvers.getObject();
+        double pad=getGlobalFootprintPadding();
+        ParkingBay bay=request.recognize(new ParkingBoxPlanner.Grid() {
+            public int cell(double x,double y) {
+                int c=(int)Math.floor((x-g.ox)/g.res),r=(int)Math.floor((y-g.oy)/g.res);
+                if(c<0 || c>=g.w || r<0 || r>=g.h) return -1;
+                int i=r*g.w+c;
+                return g.free[i]?0:g.occupied[i]?1:-1;
+            }
+            public boolean free(double[][] polygon) { return scanGrid(g,polygon,1,null,true)==0; }
+        },g.res,pad,service.parkingRotationRadius(pad),service::allowsFixedReverse);
+        return checkParkingGrid(bay,g,pad);
+    }
+
     public synchronized Map<String, Object> recalculateParking(ParkingBay draft) throws IOException {
         if (draft == null) throw new IllegalArgumentException("请先设置停车位和车头方向");
         DemoRoute.validateMapName(draft.mapName);
@@ -1763,25 +1840,40 @@ public class MapController {
         if (grid == null) throw new IllegalStateException("无法读取当前地图的栅格和坐标");
         ManeuverService maneuvers = demoManeuvers.getObject();
         double pad = getGlobalFootprintPadding();
-        // Longer straight sweeps contain every shorter sweep. Keep the original demo's 1.89 m maximum.
-        int low = 50, high = 189;
-        if (!maneuvers.allowsParkingReverse(0.5)) throw new IllegalArgumentException("当前倒车限制不允许至少 0.50 m 的往返");
-        while (low < high) {
-            int mid = (low + high + 1) / 2;
-            double distance = mid / 100.0;
-            if (maneuvers.allowsParkingReverse(distance) &&
-                    scanGrid(grid, ParkingBay.sweptFootprint(draft.parking, distance, pad), 1, null, true) == 0) {
-                low = mid;
-            } else high = mid - 1;
-        }
+        // Longer straight sweeps contain every shorter sweep. Search to the configured reverse limit and map bound.
+        int high = 50;
+        while (high < 2000 && maneuvers.allowsFixedReverse((high + 1) / 100.0)) high++;
+        if (!maneuvers.allowsFixedReverse(0.5)) throw new IllegalArgumentException("当前倒车限制不允许至少 0.50 m 的往返");
         double[] p = draft.parking;
-        ParkingBay candidate = new ParkingBay();
-        candidate.mapName = draft.mapName;
-        candidate.accessLeftM = draft.accessLeftM;
-        candidate.parking = p.clone();
-        candidate.staging = new double[]{p[0] + low / 100.0 * Math.cos(p[2]),
-                p[1] + low / 100.0 * Math.sin(p[2]), p[2]};
-        return checkParkingGrid(candidate.aligned(), grid, pad);
+        // This endpoint edits an explicit pose. Never flip the heading around the offset lidar.
+        int safe=50;
+        while (safe<high) {
+            int mid=(safe+high+1)/2;
+            if (scanGrid(grid,ParkingBay.sweptFootprint(p,mid/100.0,pad),1,null,true)==0) safe=mid;
+            else high=mid-1;
+        }
+        // For a manually oriented bay prefer the nearest open turning position.
+        // A larger independent ceiling must not pull staging to the far end of an open map.
+        int tail=(int)Math.ceil((ObstacleGuardService.CHASSIS_X-ObstacleGuardService.FOOTPRINT_BACK_M+pad)*100);
+        if (safe>tail) {
+            double c=Math.cos(p[2]), s=Math.sin(p[2]);
+            double cx=p[0]+c*ObstacleGuardService.CHASSIS_X-s*ObstacleGuardService.CHASSIS_Y;
+            double cy=p[1]+s*ObstacleGuardService.CHASSIS_X+c*ObstacleGuardService.CHASSIS_Y;
+            double radius=maneuvers.parkingRotationRadius(pad);
+            int nearest=-1;
+            for(int cm=tail;cm<=safe;cm+=10) {
+                double[][] disc=ParkingBoxPlanner.turningArea(cx+c*cm/100.0,cy+s*cm/100.0,radius);
+                if(scanGrid(grid,disc,1,null,true)==0) { nearest=cm; break; }
+            }
+            if(nearest<0) throw new IllegalArgumentException("中线外未找到足够的对正空间，请手动选择库外对准点");
+            safe=nearest;
+        }
+        ParkingBay candidate=new ParkingBay();
+        candidate.mapName=draft.mapName;
+        candidate.accessLeftM=draft.accessLeftM;
+        candidate.parking=p.clone();
+        candidate.staging=new double[]{p[0]+safe/100.0*Math.cos(p[2]),p[1]+safe/100.0*Math.sin(p[2]),p[2]};
+        return checkParkingGrid(candidate.aligned(),grid,pad);
     }
 
     public synchronized Map<String, Object> checkCustomParking(ParkingBay draft) throws IOException {
@@ -1794,8 +1886,8 @@ public class MapController {
             return checkEntryGrid(bay, grid);
         }
         double distance = bay.distanceM();
-        if (!demoManeuvers.getObject().allowsParkingReverse(distance)) {
-            throw new IllegalArgumentException("倒车距离超过现有连续倒车上限，或倒车限速为零");
+        if (!demoManeuvers.getObject().allowsFixedReverse(distance)) {
+            throw new IllegalArgumentException("倒车距离超过现有固定车位入库倒车上限，或倒车限速为零");
         }
         StaticGrid grid = loadStaticGrid(bay.mapName, true);
         if (grid == null) throw new IllegalStateException("该地图的栅格文件或坐标不支持直线回库验算");
@@ -1815,8 +1907,8 @@ public class MapController {
             if ("forward".equals(step.mode)) reverse = 0;
             if ("reverse".equals(step.mode)) {
                 reverse += step.value;
-                if (!service.allowsParkingReverse(reverse)) {
-                    throw new IllegalArgumentException("第 " + (i+1) + " 段累计倒车超过连续倒车上限");
+                if (!service.allowsFixedReverse(reverse)) {
+                    throw new IllegalArgumentException("第 " + (i+1) + " 段累计倒车超过固定车位入库倒车上限");
                 }
             }
             if (step.lateral() && !service.allowsParkingShift(step.value)) {
@@ -1897,7 +1989,7 @@ public class MapController {
     public String parkingPreviewRevision(String mapName, double[] destination) throws IOException {
         return ParkingRouteStore.savedRevision(customParkingDirectory(), mapName)
                 + "/" + java.util.Arrays.toString(destination) + "/" + getGlobalFootprintPadding()
-                + "/rect-forward-projection-v1/" + (obstacleGuardService.planningRadiusM() * turnRadiusFactor);
+                + "/rect-forward-projection-v1/" + (navigationTurnRadiusM());
     }
 
     // Bind the start request to a successful two-leg Nav2 response. Static estimates have no such ticket.
@@ -1973,7 +2065,7 @@ public class MapController {
             grid = loadStaticGrid(mapName, true);
             if (grid == null) throw new IllegalArgumentException("静态地图不可用");
             pad = getGlobalFootprintPadding();
-            radius = obstacleGuardService.planningRadiusM() * turnRadiusFactor;
+            radius = navigationTurnRadiusM();
         }
         java.util.BitSet blocked = new java.util.BitSet(grid.free.length);
         for (int i = 0; i < grid.free.length; i++) if (!grid.free[i]) blocked.set(i);
@@ -2149,6 +2241,19 @@ public class MapController {
         }
     }
 
+    /** 与 knownFreeSweep 同口径，包含未知和越界栅格，仅供拒绝后标注。 */
+    public List<double[]> blockedSweepCells(double[][] polygon) {
+        try {
+            StaticGrid grid=currentStaticGrid();
+            if (grid==null) throw new IllegalStateException("当前静态地图不可用");
+            List<double[]> cells=new ArrayList<>();
+            scanGrid(grid,polygon,400,cells,true);
+            return cells;
+        } catch (IOException e) {
+            throw new IllegalStateException("无法复核扫掠区",e);
+        }
+    }
+
     public boolean staticMapPolygonHasOccupied(double[][] poly) {
         return scanOccupied(poly, 1, null) > 0;
     }
@@ -2238,7 +2343,30 @@ public class MapController {
         }
     }
 
+    /** Only actual occupied cells from the pinned static map may identify a wall. */
+    public java.util.function.BiPredicate<Double,Double> retreatWall(String name) throws IOException {
+        StaticGrid grid=currentStaticGrid();
+        if(grid==null || !name.equals(grid.name)) throw new IOException("脱困静态地图不匹配");
+        return (x,y)->{
+            int c=(int)Math.floor((x-grid.ox)/grid.res),r=(int)Math.floor((y-grid.oy)/grid.res);
+            return staticGrid==grid && c>=0 && r>=0 && c<grid.w && r<grid.h && grid.occupied[r*grid.w+c];
+        };
+    }
+
+    public boolean knownRetreatArea(double[][] polygon) {
+        try {
+            StaticGrid grid=currentStaticGrid();
+            return grid!=null && scanGrid(grid,polygon,1,null,true,true)==0;
+        } catch(IOException e) {
+            return false;
+        }
+    }
+
     private static int scanGrid(StaticGrid g, double[][] poly, int max, List<double[]> out, boolean requireKnownFree) {
+        return scanGrid(g,poly,max,out,requireKnownFree,false);
+    }
+
+    private static int scanGrid(StaticGrid g,double[][] poly,int max,List<double[]> out,boolean requireKnownFree,boolean unknownOnly) {
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
         for (double[] p : poly) {
             minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
@@ -2249,7 +2377,9 @@ public class MapController {
         int hits = 0;
         for (int r = r0; r <= r1; r++) {
             for (int c = c0; c <= c1; c++) {
-                boolean occupied = c < 0 || r < 0 || c >= g.w || r >= g.h || (requireKnownFree ? !g.free[r * g.w + c] : g.occupied[r * g.w + c]);
+                boolean occupied = c < 0 || r < 0 || c >= g.w || r >= g.h || (unknownOnly
+                        ? !g.free[r*g.w+c] && !g.occupied[r*g.w+c]
+                        : requireKnownFree ? !g.free[r*g.w+c] : g.occupied[r*g.w+c]);
                 if (!occupied) continue;
                 double x = g.ox + (c + 0.5) * g.res, y = g.oy + (r + 0.5) * g.res;
                 if (!org.jeecg.modules.ros2.service.NavigationGeometry.cellIntersects(poly, x, y, g.res)) continue;

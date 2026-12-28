@@ -91,22 +91,28 @@ public class FastLioCapture {
         if (!nav.get("captureId").equals(id)) throw new IllegalArgumentException("采集编号不匹配或后端已重启");
         if (last != null) return last;
         stop();
-        byte[] delay = read(DELAY, 4000000), trace = read(TRACE, 2100000), marker = read("status",512);
+        byte[] delay = read(DELAY, 8000000), trace = read(TRACE, 8100000), marker = read("status",512);
         String status = delay == null || marker == null ? "unavailable" : new String(marker,StandardCharsets.UTF_8);
         if ("ok".equals(status) && (trace == null || trace.length == 0)) status = "missing_internal";
         byte[] runtime = read("amcl-runtime.json", 512000);
-        byte[] tf = read("tf.jsonl", 4000000);
-        byte[] scan = read("scan.jsonl", 12000000);
-        byte[] poses = read("amcl-pose.jsonl", 2000000);
+        byte[] tf = read("tf.jsonl", 16000000);
+        byte[] scan = read("scan.jsonl", 48000000);
+        byte[] poses = read("amcl-pose.jsonl", 8000000);
         if ("ok".equals(status) && (runtime == null || tf == null || tf.length == 0 ||
                 scan == null || scan.length == 0 || poses == null)) status = "missing_localization";
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
-                entry(zip, "navigation-capture.json", JSON.writeValueAsBytes(nav));
+                zip.putNextEntry(new ZipEntry("navigation-capture.json"));
+                com.fasterxml.jackson.core.JsonGenerator json=JSON.getFactory().createGenerator(zip);
+                json.disable(com.fasterxml.jackson.core.JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+                try(com.fasterxml.jackson.core.JsonGenerator out=json) { JSON.writeValue(out,nav); }
+                zip.closeEntry();
                 entry(zip, DELAY, delay);
                 entry(zip, TRACE, trace);
                 entry(zip, "amcl-runtime.json", runtime);
+                entry(zip, "lattice-runtime.json", read("lattice-runtime.json", 64000));
+                entry(zip, "global-costmap.jsonl", read("global-costmap.jsonl", 8000000));
                 entry(zip, "tf.jsonl", tf);
                 entry(zip, "scan.jsonl", scan);
                 entry(zip, "amcl-pose.jsonl", poses);
@@ -127,7 +133,7 @@ public class FastLioCapture {
     private void cleanup() {
         if (dir == null) return;
         for (String file : Arrays.asList("probe.py","observer.log","ready","external","status","delay.tmp",DELAY,TRACE,
-                "amcl-runtime.json","tf.jsonl","scan.jsonl","amcl-pose.jsonl","")) {
+                "lattice-runtime.json","global-costmap.jsonl","amcl-runtime.json","tf.jsonl","scan.jsonl","amcl-pose.jsonl","")) {
             try { Files.deleteIfExists(dir.resolve(file)); } catch (IOException ignored) { }
         }
         dir = null;

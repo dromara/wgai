@@ -106,6 +106,16 @@ public class PlcController {
         return Result.OK(hardwareService.plcInfo());
     }
 
+    @PostMapping("/manual/mode")
+    public Result<String> manualMode(@RequestParam("mode") String mode) {
+        try {
+            maneuverService.selectManualMode(mode);
+            return Result.OK("已发送零速模式指令，等待底盘反馈");
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return Result.error(e.getMessage());
+        }
+    }
+
     @PostMapping("/manual/prepare")
     public Result<String> prepareManual() {
         try {

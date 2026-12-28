@@ -28,6 +28,8 @@ public final class NarrowPassages {
     }
 
     public static final class Zone extends Request {
+        transient double releaseM;
+        transient boolean wallRetreat; // assigned only to an in-memory recovery plan
         public String source, revision;
         public Segment[] segments;
         public double[][] feedback; // elapsed ms, signed manual direction, measured steering degrees
@@ -47,6 +49,65 @@ public final class NarrowPassages {
 
     static double distance(double[] a,double[] b) {
         return hypot(parkingOffset(a,b,false),parkingOffset(a,b,true));
+    }
+
+    private static double[] port(double x,double y,double yaw) {
+        double u=ObstacleGuardService.CHASSIS_X,v=ObstacleGuardService.CHASSIS_Y;
+        return new double[]{x-u*cos(yaw)+v*sin(yaw),y-u*sin(yaw)-v*cos(yaw),wrap(yaw)};
+    }
+
+    // Find the centre of each contiguous parking gap, without assuming which aisle is intended.
+    static List<double[][]> suggest(Request r,double pad,Predicate<double[][]> free,double[] current) {
+        if (r.name==null || r.name.trim().isEmpty()) r.name="候选";
+        double[] b=draft(r,"","auto").box;
+        List<double[]> ports=new ArrayList<>();
+        for(int side=0;side<4;side++) {
+            double yaw=side*PI/2, cx=(b[0]+b[2])/2, cy=(b[1]+b[3])/2;
+            double width=b[2]-b[0],height=b[3]-b[1];
+            double span=side%2==0?height:width, depth=side%2==0?width:height;
+            int n=min(100,max(2,2*(int)ceil(span/.30)));
+            for(double offset:new double[]{1.5,3.0}) {
+                int first=-1;
+                List<double[]> gaps=new ArrayList<>();
+                for(int i=0;i<=n+1;i++) {
+                    double t=span*(i/(double)n-.5);
+                    double x=cx-cos(yaw)*(depth/2+offset)-sin(yaw)*t;
+                    double y=cy-sin(yaw)*(depth/2+offset)+cos(yaw)*t;
+                    if(i<=n && free.test(ParkingBay.sweptFootprint(port(x,y,yaw),.35,pad))) {
+                        if(first<0) first=i;
+                    } else if(first>=0) {
+                        double mid=span*(((first+i-1)/2)/(double)n-.5);
+                        gaps.add(new double[]{cx-cos(yaw)*(depth/2+offset)-sin(yaw)*mid,
+                                cy-sin(yaw)*(depth/2+offset)+cos(yaw)*mid,yaw,i-first});
+                        first=-1;
+                    }
+                }
+                if(!gaps.isEmpty()) {
+                    gaps.sort((a,c)->Double.compare(c[3],a[3]));
+                    ports.addAll(gaps.subList(0,min(2,gaps.size())));
+                    break;
+                }
+            }
+        }
+        List<double[][]> result=new ArrayList<>();
+        for(double[] a:ports) for(double[] c:ports) {
+            if(a[2]==c[2]) continue;
+            double[] entry=port(a[0],a[1],a[2]), exit=port(c[0],c[1],c[2]+PI);
+            if(free.test(ParkingBay.sweptFootprint(exit,.35,pad))) result.add(new double[][]{entry,exit});
+        }
+        if(NavigationGeometry.finitePose(current)) result.sort(Comparator.comparingDouble(pair->
+                distance(current,pair[0])+abs(wrap(current[2]-pair[0][2]))));
+        return result;
+    }
+
+    static void checkPorts(Zone z,double pad,Predicate<double[][]> free) {
+        for(double[] point:new double[][]{z.entry,z.exit}) {
+            String label=point==z.entry?"入口":"出口";
+            if(z.inside(point)) throw new IllegalArgumentException(label+"车身中心在框内，请移到框外直道");
+            if(!free.test(ParkingBay.sweptFootprint(point,0,pad)))
+                throw new IllegalArgumentException(label+"车身占用障碍或未知区域，请换候选或调整位置和车头方向");
+        }
+        if(distance(z.entry,z.exit)<.5) throw new IllegalArgumentException("出入口距离过近，请选择不同通道");
     }
 
     static Zone draft(Request r,String revision,String source) {
@@ -198,13 +259,43 @@ public final class NarrowPassages {
         DemoRoute.validatePose(z.entry); DemoRoute.validatePose(z.exit);
         if (z.inside(z.entry) || z.inside(z.exit) || distance(z.entry,z.exit)<0.5)
             throw new IllegalArgumentException("请在框外两端设置不同的入口和出口，留出停车空间");
-        if (z.segments==null || z.segments.length==0 || z.segments.length>32)
+        validateSegments(z,pad,radius,free,planner,true);
+    }
+
+    static final class BlockedSweep extends IllegalArgumentException {
+        final double[] pose;
+        final double[][] polygon;
+        final int segment;
+        final String action;
+        BlockedSweep(int index, double[] from, String label, double[][] sweep) {
+            super("第"+index+"段"+label+"，静态地图扫掠区未通过净空检查");
+            pose=from.clone();
+            polygon=sweep;
+            segment=index;
+            action=label;
+        }
+    }
+
+    // The union during a straight retreat is one rectangle. Only the initial
+    // front cap can recede; the sides, rear and final footprint keep full padding.
+    static boolean retreatClear(double[] start,double[] back,double pad,Predicate<double[][]> free) {
+        double d=-parkingOffset(start,back,false);
+        if(!(d>0 && Double.isFinite(d)) || !(pad>.05 && pad<=1)
+                || !(abs(parkingOffset(start,back,true))<1e-7 && abs(wrap(start[2]-back[2]))<1e-7)) return false;
+        return free.test(ParkingBay.sweptFootprint(back,d-pad+.05,pad))
+                && free.test(ParkingBay.sweptFootprint(back,0,pad));
+    }
+
+    static void validateSegments(Zone z,double pad,double radius,Predicate<double[][]> free,CornerPlanner planner,boolean boxed) {
+        if (z.segments==null || z.segments.length==0 || z.segments.length>(boxed?32:128))
             throw new IllegalArgumentException("通行分段数量无效");
         int last=0, count=0;
         z.changes=0;
         boolean hit=false;
         double[] prev=z.entry;
+        int segmentIndex=0;
         for (Segment leg:z.segments) {
+            segmentIndex++;
             if (leg.points==null || leg.points.length<2 || (count+=leg.points.length)>5000)
                 throw new IllegalArgumentException("轨迹点数无效");
             for (double[] p:leg.points) DemoRoute.validatePose(p);
@@ -219,9 +310,14 @@ public final class NarrowPassages {
                 step.mode=turn?(amount>0?"turnLeft":"turnRight"):(amount>0?"left":"right");
                 step.value=abs(amount);
                 double[] expected=step.at(from,1);
-                if (!(step.value>0) || (turn && step.value>120) || distance(expected,to)>.01
-                        || abs(wrap(expected[2]-to[2]))>.01 || !planner.safe(from,step))
-                    throw new IllegalArgumentException("横移或旋转扫掠区不可通行");
+                String label=String.format(Locale.ROOT,turn?(planner.angleLimited()?"原地%s旋 %.1f°（按转角检查）":"原地%s旋 %.1f°（整圆检查）"):"向%s横移 %.2f 米",
+                        amount>0?"左":"右",step.value);
+                if (!(step.value>0) || (turn && step.value>120))
+                    throw new IllegalArgumentException("第"+segmentIndex+"段"+label+"，动作幅度无效");
+                if (distance(expected,to)>.01 || abs(wrap(expected[2]-to[2]))>.01)
+                    throw new IllegalArgumentException("第"+segmentIndex+"段"+label+"，动作终点与规划不一致");
+                double[][] blocked=planner.blockedSweep(from,step);
+                if (blocked!=null) throw new BlockedSweep(segmentIndex,from,label,blocked);
             } else {
                 int dir="previewForward".equals(leg.mode)?1:"previewReverse".equals(leg.mode)?-1:0;
                 if (dir==0) throw new IllegalArgumentException("未知通行动作");
@@ -235,19 +331,30 @@ public final class NarrowPassages {
                     if (d>1.5 || dir*parkingOffset(a,b,false)<0.75*d || abs(yaw)>d/radius+0.035)
                         throw new IllegalArgumentException("轨迹存在跳点、侧滑或过急转向，请重新规划或示教");
                     length+=d;
+                    if(z.wallRetreat && segmentIndex==1 && i==1 && dir<0 && !boxed) {
+                        if(!retreatClear(a,b,pad,free)) throw new IllegalArgumentException("贴墙直退扫掠复核未通过");
+                        continue;
+                    }
                     int n=(int)ceil(max(d/.05,abs(yaw)/toRadians(1)));
                     for (int k=0;k<=n;k++) {
                         double t=(double)k/n;
                         double[] q={a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),wrap(a[2]+yaw*t)};
                         if (!free.test(ParkingBay.sweptFootprint(q,0,pad)))
-                            throw new IllegalArgumentException("整车扫掠区碰到障碍、未知格或地图边界");
-                        hit|=z.inside(q);
+                            {
+                                double[] xy=center(q);
+                                throw new IllegalArgumentException(String.format(Locale.ROOT,
+                                        "第%d段%s，整车扫掠区碰到障碍、未知格或地图边界。底盘中心 (%.3f, %.3f)，车头 %.1f°，轮廓外扩 %.3f m",
+                                        segmentIndex,dir>0?"前进":"倒车",xy[0],xy[1],toDegrees(q[2]),pad));
+                            }
+                        if (boxed) hit|=z.inside(q);
                     }
                 }
-                if (length<=.32 || distance(from,to)<=.32) throw new IllegalArgumentException("换向段过短，无法可靠停车");
+                if (length<=.32 || distance(from,to)<=.32) throw new IllegalArgumentException(
+                        String.format(Locale.ROOT,"第%d段%s，换向段过短，无法可靠停车。路径 %.3f m，首尾间距 %.3f m，两者均需大于 0.32 m",
+                                segmentIndex,dir>0?"前进":"倒车",length,distance(from,to)));
                 leg.distanceM=length;
             }
-            for (double[] p:leg.points) {
+            if (boxed) for (double[] p:leg.points) {
                 double[] c=center(p);
                 if (c[0]<z.box[0]-4 || c[0]>z.box[2]+4 || c[1]<z.box[1]-4 || c[1]>z.box[3]+4)
                     throw new IllegalArgumentException("轨迹绕出框选区域过远，请扩大范围或调整出入口");
@@ -255,9 +362,9 @@ public final class NarrowPassages {
             }
             prev=to;
         }
-        if (!hit || distance(prev,z.exit)>.04 || abs(wrap(prev[2]-z.exit[2]))>toRadians(2))
+        if ((boxed && !hit) || distance(prev,z.exit)>.04 || abs(wrap(prev[2]-z.exit[2]))>toRadians(2))
             throw new IllegalArgumentException("轨迹没有穿过通行区或未衔接出口");
-        if (z.changes>z.maxChanges) throw new IllegalArgumentException("轨迹换向次数超过设置上限");
+        if (z.changes>z.maxChanges) throw new IllegalArgumentException("轨迹换向 "+z.changes+" 次，超过上限 "+z.maxChanges+" 次");
     }
 
     private static final class Recording {

@@ -231,9 +231,12 @@ public class AgvParamService {
         PARAMS.add(new ParamDef("plc.reverse.max-rpm", "自动倒车限速", "maneuver", "r/min", "int", 1, 3000,
                 "自动导航倒车时 VW1004 上限，和自动导航限速取小。雷达在车头，车尾后面基本是盲区，倒车只能靠慢。",
                 HW + "#reverseMaxRpm"));
-        PARAMS.add(new ParamDef("plc.reverse.max-distance-m", "单段倒车最长距离", "maneuver", "m", "double", 0, 20,
-                "按 /Odometry 实测的连续倒车距离，超过就不再执行倒车指令(Nav2 会报走不动)。出现前进指令或发新目标后解除。0 = 禁止自动倒车。",
+        PARAMS.add(new ParamDef("plc.reverse.max-distance-m", "普通导航连续倒车上限", "maneuver", "m", "double", 0, 20,
+                "普通导航、窄弯、出库和前往库外接入点的倒车上限，默认 2 米。停车等待不清零。设为 0 禁止所有自动倒车。",
                 HW + "#reverseMaxDistanceM"));
+        PARAMS.add(new ParamDef("plc.reverse.parking-max-distance-m", "固定车位入库倒车上限", "maneuver", "m", "double", 0, 20,
+                "仅限固定车位停稳对正后的入库段，实际按验算路线长度倒车。连续倒车累计超限时拒绝入库，0 禁用固定入库倒车。车尾有盲区，须确认后方净空。",
+                HW + "#parkingReverseMaxDistanceM"));
         PARAMS.add(new ParamDef("plc.maneuver.mode-switch-timeout-ms", "切模式等待反馈", "maneuver", "ms", "long", 500, 30000,
                 "写模式字后等 V1200.2(旋转)/V1200.3(平移)/V1200.1(直行) 点亮的最长时间，舵轮转到位要时间。超时即中止机动。",
                 HW + "#modeSwitchTimeoutMs"));

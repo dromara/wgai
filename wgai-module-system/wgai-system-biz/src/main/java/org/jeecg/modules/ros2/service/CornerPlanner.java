@@ -47,8 +47,14 @@ final class CornerPlanner {
 
     private final double pad, tight, maxShift, margin, radius;
     private final Predicate<double[][]> free;
+    private final double turnMargin;
 
     CornerPlanner(double pad, double tight, double maxShift, double margin, double radius, Predicate<double[][]> free) {
+        this(pad,tight,maxShift,margin,radius,free,-1);
+    }
+
+    CornerPlanner(double pad,double tight,double maxShift,double margin,double radius,Predicate<double[][]> free,double turnMargin) {
+        this.turnMargin=turnMargin;
         this.pad = pad;
         this.tight = tight;
         this.maxShift = maxShift;
@@ -117,28 +123,34 @@ final class CornerPlanner {
         double x=parkingOffset(a,b,false), y=parkingOffset(a,b,true);
         if (abs(angle)<toRadians(2) && abs(y)>=0.15 && abs(y)<=maxShift && x>=0) {
             for (double fraction : new double[]{0.5,0,1}) {
-                best = consider(best,a,b,x*fraction,x*(1-fraction),y,0,span);
+                best = consider(best,a,b,x*fraction,x*(1-fraction),y,0,span,0);
             }
         } else if (abs(angle)>=toRadians(25) && abs(angle)<=toRadians(120)) {
             // In the incoming frame: (x,y) = (in,shift) + out*(cos(angle),sin(angle)).
             // Try the centreline, then offset the pivot to either side.
             for (double shift : new double[]{0, maxShift/2,-maxShift/2,maxShift,-maxShift}) {
                 if (shift!=0 && abs(shift)<0.15) continue;
-                double out=(y-shift)/sin(angle);
-                best=consider(best,a,b,x-out*cos(angle),out,shift,angle,span);
+                // Search for a safe pivot on either side of the exit centreline.
+                // The outgoing lateral move is expressed in the rotated chassis frame.
+                for (double after:new double[]{0,maxShift/2,-maxShift/2,maxShift,-maxShift}) {
+                    if (after!=0 && abs(after)<0.15) continue;
+                    double out=(y-shift-after*cos(angle))/sin(angle);
+                    best=consider(best,a,b,x-out*cos(angle)+after*sin(angle),out,shift,angle,span,after);
+                }
             }
         }
         return best;
     }
 
-    private Plan consider(Plan best, double[] a, double[] b, double in, double out, double shift, double angle, int span) {
+    private Plan consider(Plan best, double[] a, double[] b, double in, double out, double shift, double angle, int span, double after) {
         if (in < 0 || out < 0 || in+out > 10 || span<3) return best;
-        double cost = (shift!=0?1+abs(shift):0) + (angle!=0?1+abs(angle):0) - 0.20*span;
+        double cost = (after!=0?1+abs(after):0) + (shift!=0?1+abs(shift):0) + (angle!=0?1+abs(angle):0) - 0.20*span;
         if (best!=null && cost>=best.cost) return best;
         double[] entry=advance(a,in), p=entry;
         List<ParkingBay.Step> actions=new ArrayList<>();
         if (shift!=0) actions.add(step("left","right",shift));
         if (angle!=0) actions.add(step("turnLeft","turnRight",toDegrees(angle)));
+        if (after!=0) actions.add(step("left","right",after));
         for (ParkingBay.Step action : actions) p=action.at(p,1);
         double[] end=advance(p,out);
         if (hypot(end[0]-b[0],end[1]-b[1])>0.10) return best;
@@ -152,8 +164,16 @@ final class CornerPlanner {
     }
 
     boolean safe(double[] pose, ParkingBay.Step step) {
-        if (step.rotation()) return free.test(step.sweep(pose,pad,radius));
-        double distance = step.signed()+copySign(margin,step.signed());
-        return free.test(ParkingBay.sweptFootprint(pose,0,pad,distance));
+        return blockedSweep(pose,step)==null;
+    }
+
+    boolean angleLimited() { return turnMargin>=0; }
+
+    double[][] blockedSweep(double[] pose, ParkingBay.Step step) {
+        if (step.rotation() && angleLimited())
+            return LatticeSweep.blocked(pose,toRadians(step.signed()),turnMargin,free);
+        double[][] area=step.rotation()?step.sweep(pose,pad,radius):
+                ParkingBay.sweptFootprint(pose,0,pad,step.signed()+copySign(margin,step.signed()));
+        return free.test(area)?null:area;
     }
 }
