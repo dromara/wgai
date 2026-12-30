@@ -184,7 +184,7 @@ public final class ParkingRouteStore {
         return route;
     }
 
-    private static Segment straightSegment(double[] from, double[] to, String action, String mode) {
+    static Segment straightSegment(double[] from, double[] to, String action, String mode) {
         Segment segment = new Segment();
         segment.action = action;
         segment.mode = mode;

@@ -149,6 +149,10 @@ final class Nav2PreviewPlanner {
         }
     }
 
+    static final class GuideUnavailable extends IOException {
+        GuideUnavailable(String message) { super(message); }
+    }
+
     static final class NoRoute extends IOException {
         NoRoute(String message) { super(message); }
     }
@@ -221,6 +225,10 @@ final class Nav2PreviewPlanner {
                         code = 208;
                     if (code == 0 || code == 207 || code == 208) throw new PlannerAborted(detail,code);
                 }
+                if (GUIDE.equals(leg) && response.has("status") && response.get("status").getAsInt()==0
+                        && response.has("values") && response.get("values").isJsonPrimitive()
+                        && response.get("values").getAsString().contains("No action server available"))
+                    throw new GuideUnavailable(detail);
                 throw new IOException(detail);
             }
             JsonObject path = response.getAsJsonObject("values").getAsJsonObject("path");

@@ -131,8 +131,12 @@ public final class ParkingBay {
         double left = ObstacleGuardService.FOOTPRINT_LEFT_M + paddingM + Math.max(0, shift);
         double right = -ObstacleGuardService.FOOTPRINT_RIGHT_M - paddingM + Math.min(0, shift);
         double c = Math.cos(parking[2]), s = Math.sin(parking[2]);
-        // 所有实车、静态地图和入库扫掠检查保留完整矩形。
-        double[][] points = {{front,right}, {front,left}, {back,left}, {back,right}};
+        // 两个平行矩形沿轴平移的并集。后退从终点向前扫，宽底盘的后沿必须覆盖整个行程。
+        // distanceM 为负仅用于已核验的贴墙直退，裁去正在远离的前端余量，不移动台阶。
+        double shoulder = ObstacleGuardService.SHOULDER_X - paddingM;
+        double inset = ObstacleGuardService.CHASSIS_HALF_M - ObstacleGuardService.TAIL_HALF_M;
+        double[][] points = {{front,right}, {front,left}, {shoulder,left}, {shoulder,left-inset},
+                {back,left-inset}, {back,right+inset}, {shoulder,right+inset}, {shoulder,right}};
         for (double[] point : points) {
             double x = point[0], y = point[1];
             point[0] = parking[0] + c * x - s * y;

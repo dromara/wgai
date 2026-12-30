@@ -1,6 +1,7 @@
 package org.jeecg.modules.ros2.service;
 
 import org.jeecg.modules.ros2.controller.MapController;
+import org.jeecg.modules.ros2.controller.NavigationController;
 import org.jeecg.modules.ros2.model.ParkingBay;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
@@ -61,6 +62,7 @@ public final class CustomParkingCheck {
                             new double[][]{goal,route.entry()});
                 }
                 @Override public double parkingRotationRadius(double pad) { return 3.5; }
+                @Override public double latticeTurnMargin(double pad) { return Math.max(.5,pad); }
                 @Override public boolean allowsParkingShift(double distance) { return Math.abs(distance) <= 1; }
                 @Override public boolean allowsParkingReverse(double distance) { return distance <= 2.0 + 1e-9; }
                 @Override public boolean allowsFixedReverse(double distance) { return distance <= reverseLimit[0] + 1e-9; }
@@ -146,6 +148,20 @@ public final class CustomParkingCheck {
             ParkingPreview noReturn = new ParkingPreview(1.61, pose -> pose[0] <= 5.001 && Math.abs(pose[1]) < 0.001,
                     distance -> distance <= 2);
             reject(() -> noReturn.plan(saved, new double[]{5,0,0}), "返程");
+            // A cell 2.45 m to the side is inside the old circle, outside a 5° turn, inside a 90° turn.
+            double[] chassis=NarrowPassages.center(entry.access);
+            int wall=(399-(int)Math.floor((chassis[1]+2.45+10)/.05))*400+(int)Math.floor((chassis[0]+10)/.05);
+            pixels[wall]=0;
+            Files.write(pgm,header);Files.write(pgm,pixels,StandardOpenOption.APPEND);
+            entry.steps = new ParkingBay.Step[]{step("turnLeft",5)};
+            check(Boolean.TRUE.equals(maps.checkCustomParking(entry).get("clear")),"small fixed turn beside wall");
+            entry.steps = new ParkingBay.Step[]{step("turnLeft",90)};
+            check(Boolean.FALSE.equals(maps.checkCustomParking(entry).get("clear")),"large turn crosses wall");
+            pixels[wall]=(byte)205;
+            Files.write(pgm,header);Files.write(pgm,pixels,StandardOpenOption.APPEND);
+            check(Boolean.FALSE.equals(maps.checkCustomParking(entry).get("clear")),"turn crosses unknown cell");
+            pixels[wall]=(byte)255;
+            Files.write(pgm,header);Files.write(pgm,pixels,StandardOpenOption.APPEND);
             entry.steps = new ParkingBay.Step[]{step("turnLeft", 90), step("turnRight", 90)};
             check(Boolean.TRUE.equals(maps.checkCustomParking(entry).get("clear")), "Rotation sweep clear");
             ParkingRouteStore.Route turning = ParkingRouteStore.customRoute(entry);
@@ -172,8 +188,52 @@ public final class CustomParkingCheck {
             ParkingBay single = bay(0, 0, Math.PI / 2, 0, 0, 0);
             single.staging = null;
             reverseLimit[0]=20;
+            java.util.List<Map<String,Object>> nearby = maps.nearbyParking(single);
+            check(!nearby.isEmpty() && single.staging == null && single.parking[0] == 0 && single.parking[1] == 0
+                    && !Files.exists(savedFile), "Nearby choices do not change or save the draft");
+            for (Map<String,Object> option : nearby) {
+                ParkingBay choice = (ParkingBay) option.get("bay");
+                check(choice.parking[2] == single.parking[2] && Math.hypot(choice.parking[0], choice.parking[1]) <= .50001
+                        && option.get("route") != null && Boolean.TRUE.equals(maps.checkCustomParking(choice).get("clear")),
+                        "Only checked straight entries with original heading");
+            }
             double autoDistance=(Double)maps.recalculateParking(single).get("distanceM");
             check(autoDistance>2 && autoDistance<3,"nearest open staging instead of ceiling");
+            NavigationController controller = new NavigationController();
+            put(maps,"stateLatticeEnabled",true);
+            int[] attempts={0};
+            ManeuverService approach = new ManeuverService(){
+                @Override public double[][] previewParkingEntry(Map<String,Object> candidate) throws Exception {
+                    if (++attempts[0]==1) throw new java.io.IOException("blocked first approach");
+                    ParkingBay selected=(ParkingBay)candidate.get("bay");
+                    return new double[][]{selected.accessPose()};
+                }
+            };
+            for (String field:new String[]{"mapController","maneuverService"}) {
+                Field dependency=NavigationController.class.getDeclaredField(field);
+                dependency.setAccessible(true);
+                dependency.set(controller,field.equals("mapController")?maps:approach);
+            }
+            Object checked=controller.recalculateParking(single).getResult();
+            check(checked instanceof Map && attempts[0]==2,"failed entry retries outward");
+            ParkingBay selected=(ParkingBay)((Map<?,?>)checked).get("bay");
+            check(Math.abs(selected.distanceM()-autoDistance-.5)<1e-6 &&
+                    Arrays.equals(selected.parking,single.parking) && !Files.exists(savedFile),
+                    "only staging moves, no automatic save");
+            int[] configAttempts={0};
+            ManeuverService misconfigured = new ManeuverService() {
+                @Override public double[][] previewParkingEntry(Map<String,Object> candidate) throws Exception {
+                    configAttempts[0]++;
+                    throw new ParkingControllerUnavailable(new IllegalStateException("missing controller plugin"));
+                }
+            };
+            Field serviceField=NavigationController.class.getDeclaredField("maneuverService");
+            serviceField.setAccessible(true);
+            serviceField.set(controller,misconfigured);
+            Map<?,?> refused=(Map<?,?>)controller.recalculateParking(single).getResult();
+            check(configAttempts[0]==1 && !refused.containsKey("approach")
+                    && refused.get("approachWarning").toString().contains("missing controller plugin")
+                    && !Files.exists(savedFile),"controller errors must not trigger alternate entrances");
             reverseLimit[0]=2;
             Map<String, Object> preview = maps.recalculateParking(single);
             check(preview.get("route") != null && !Files.exists(savedFile)

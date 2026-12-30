@@ -127,7 +127,7 @@ namespace nav2_smac_planner
       node, name + ".turn_margin_m", rclcpp::ParameterValue(0.50));
     nav2_util::declare_parameter_if_not_declared(
       node, name + ".reverse_limit_m", rclcpp::ParameterValue(2.0));
-    RCLCPP_INFO(_logger, "ManeuverLattice signed sweep v1 enabled");
+    RCLCPP_INFO(_logger, "ManeuverLattice signed sweep v2 enabled");
   }''')
     # Read the parameter snapshot before taking planner locks, since a ROS
     # parameter callback takes them in parameter -> planner order.

@@ -10,6 +10,8 @@ public class NavigationCaptureCheck {
         trace.event("before", Collections.emptyMap());
         Map<String, Object> start = trace.startNavigationCapture(Collections.singletonMap("mapName", "test-map"));
         String id = (String) start.get("captureId");
+        long now=System.nanoTime();
+        trace.plcTiming("feedback","read","block",now,now+1000000,null);
         trace.event("nav2-plan", Collections.singletonMap("pointCount", 23));
         trace.markStop(System.nanoTime(), System.currentTimeMillis(), 8, "unstable", Collections.emptyMap());
         trace.event("emergency-stop", Collections.singletonMap("s7AssertReturnedAfterMs", 15.0));
@@ -25,7 +27,9 @@ public class NavigationCaptureCheck {
             }
         }
         trace.event("after", Collections.emptyMap());
-        if (!result.equals(trace.finishNavigationCapture(id)) || trace.status() == null) {
+        // PLC rows and columns are arrays recreated on export. Compare the wire content, not array identity.
+        com.google.gson.Gson gson = new com.google.gson.Gson();
+        if (!gson.toJsonTree(result).equals(gson.toJsonTree(trace.finishNavigationCapture(id))) || trace.status() == null) {
             throw new AssertionError("Retry changed the export or cleared the automatic stop trace");
         }
         System.out.println("PASS: pre-roll, navigation and stop events, stale IDs, retryable export and independent automatic stop trace");

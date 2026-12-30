@@ -56,6 +56,10 @@ public class ManeuverService {
     @Value("${plc.maneuver.enabled:true}")
     private volatile boolean enabled;
 
+    // Commission only with validated rear sensing in the live obstacle cloud.
+    @Value("${plc.maneuver.rear-coverage-verified:false}")
+    private boolean rearCoverageVerified;
+
     /** 目标方位与车头朝向相差超过这个角度才预旋转(目标在身后)。小于它交给 Nav2 走弧线 */
     @Value("${plc.maneuver.pre-rotate-min-deg:100}")
     private volatile double preRotateMinDeg;
@@ -149,6 +153,8 @@ public class ManeuverService {
         final long startedAtMs = System.currentTimeMillis();
         volatile double gx, gy, gth;
         volatile boolean wallRecoveryUsed, replanAfterRelease;
+        String rotationVeto;
+        volatile int firstPlanResends; // 仅普通任务，首条路径超时的重发额度不随行驶进度重置
         final double side;
         DemoRoute demo;
         ParkingRouteStore.Route parkingRoute;
@@ -165,6 +171,7 @@ public class ManeuverService {
         volatile int demoLeg;
         /** 精确停车：到达后原地转 + 平移对位；false = 到附近就算完成 */
         final boolean precise;
+        String preciseMap;
         volatile boolean aborted;
         volatile boolean finished;
         volatile ROS2BridgeService.AmclSample poseSample;
@@ -180,7 +187,8 @@ public class ManeuverService {
         volatile CornerPlanner.Plan plannedCorner;
         volatile Zone passage;
         List<Zone> lattice;
-        boolean latticeLeg;
+        boolean latticeLeg, approachRetried, approachChecker;
+        double approachTolerance;
         boolean gridReady;
         volatile boolean passageRunning;
         final java.util.Set<String> passed = new java.util.HashSet<>();
@@ -195,6 +203,10 @@ public class ManeuverService {
     /** 拒绝执行：判定没过，车一动没动，可以放心走下一步(比如交给 Nav2) */
     private static class Refused extends Exception {
         Refused(String m) { super(m); }
+    }
+
+    private static final class ReplanApproach extends Refused {
+        ReplanApproach(String reason) { super(reason); }
     }
 
     private static final class Aborted extends RuntimeException {
@@ -273,7 +285,28 @@ public class ManeuverService {
     }
 
     /** Per send, including approach legs and retries. /plan has no goal UUID. */
+    // Nav2 已持续发出行驶指令但本段没有有效路径。只允许提前停车复核，不能据此放行。
+    static final class PathWait {
+        private long sinceNs, lastNs;
+        private int count;
+
+        synchronized void velocity(long now) {
+            if (count==0 || now-lastNs>750_000_000L) {
+                sinceNs=now;
+                count=0;
+            }
+            lastNs=now;
+            count++;
+        }
+
+        synchronized boolean missing(long now) {
+            return count>=8 && now-lastNs>=0 && now-lastNs<=750_000_000L
+                    && lastNs-sinceNs>=4_000_000_000L;
+        }
+    }
+
     private static final class TrackingLeg {
+        final PathWait pathWait=new PathWait();
         final long startedNs = System.nanoTime();
         final double[] goal;
         double[] waitingCenter;
@@ -281,8 +314,8 @@ public class ManeuverService {
         final ReversalWindow reversals=new ReversalWindow();
         volatile Zone diversion;
         volatile NavigationGeometry.TrackingPath validatedPath;
-        volatile boolean cornerCandidate, forwardWall;
-        volatile boolean stopping, cancelled;
+        volatile boolean cornerCandidate, forwardWall, turnDenied;
+        volatile boolean stopping, cancelled, firstPlanTimeout;
         final int retry;
         double[] restartCenter;
         volatile boolean madeProgress;
@@ -290,6 +323,9 @@ public class ManeuverService {
         long progressNs;
         long progressCheckNs;
         long steeringPausedNs;
+        long nextNoticeNs;
+        boolean steeringNotice;
+        boolean waitingNotice;
         RobotHardwareService.SteeringFeedback lastSteeringSample;
         RobotHardwareService.SteeringFeedback lastSteeringChange;
         double steeringReferenceDeg;
@@ -438,12 +474,17 @@ public class ManeuverService {
             throw new IllegalArgumentException("自动导航需要启用雷达障碍停车距离");
         }
         if (isDemoRunning()) throw new IllegalArgumentException("请先取消演示路线");
+        bridge.recheckParkingStop();
         if (bridge.hasOutstandingParkingPath()) throw new IllegalArgumentException("固定轨迹尚未确认停止");
         double s = side == null ? 0 : side;
         if (Math.abs(s) > lateralMaxM) {
             throw new IllegalArgumentException(String.format("侧向对位 %.2fm 超过单次平移上限 %.2fm", s, lateralMaxM));
         }
         long preparationId = preparationSequence.incrementAndGet();
+        if (precise || s!=0) {
+            try { requirePreciseController(null); }
+            catch (Refused unavailable) { throw new IllegalArgumentException("精确停车预检失败，未发车："+unavailable.getMessage()); }
+        }
         StablePose checked;
         try { checked = awaitStablePose(null, preparationId); }
         catch (LocalizationRefused e) { throw new GoalRejectedException(e.getMessage(), e.data); }
@@ -474,7 +515,9 @@ public class ManeuverService {
             base = Math.abs(wrap(bearing - cur[2])) <= Math.PI / 2 ? bearing : wrap(bearing + Math.PI);
         }
 
-        double[] fit = findGoalFit(x, y, base, s, theta != null, center);
+        if (precise && (!enabled || !goalAlign)) throw new IllegalArgumentException("精确停车未启用，请检查底盘机动和终点对位配置");
+        String preciseMap = (precise || s != 0) ? mapController.navigationMapName() : null;
+        double[] fit = findGoalFit(x, y, base, s, theta != null, center, precise);
         if (fit == null) {
             double[] radar = goalRadar(x, y, base, center);
             x = radar[0];
@@ -485,7 +528,7 @@ public class ManeuverService {
             }
             List<double[]> hits = (List<double[]>) d.get("hits");
             throw new GoalRejectedException(String.format(
-                    "%s车身放不下(红框为车身，红点为压到的障碍格，共 %d 处)。%s",
+                    precise ? "精确目标车身放不下，请调整目标或车头方向" : "%s车身放不下(红框为车身，红点为压到的障碍格，共 %d 处)。%s",
                     theta != null ? "该朝向附近(±6°、横向±0.2m)" : "任何朝向", hits.size(),
                     theta != null ? "换位置，或拖箭头时对齐车位方向" : "离障碍远一点，或用「指定朝向目标」按车位方向拖"), d);
         }
@@ -530,7 +573,8 @@ public class ManeuverService {
             if (hw.isTestActive()) throw new IllegalArgumentException("请先松开手动控制按钮");
             if (bridge.planningPreview()) throw new IllegalArgumentException("正在请求 Nav2 路线预览");
             if (isDemoRunning()) throw new IllegalArgumentException("请先取消演示路线");
-            if (bridge.hasOutstandingParkingPath()) throw new IllegalArgumentException("固定轨迹尚未确认停止");
+            try { checkFailedPathStopped(); }
+            catch (IllegalStateException held) { throw new IllegalArgumentException(held.getMessage()); }
             if (forwardStart && (isRunning() || hw.isEmergencyStopActive()
                     || hw.getCurrentMode() != RobotHardwareService.DriveMode.STOP || hw.getLastRpm() != 0))
                 throw new IllegalArgumentException("尾角起步要求车辆停稳且无急停");
@@ -542,6 +586,7 @@ public class ManeuverService {
             }
             hw.resetReverseTracker();
             m = new Mission(seq.incrementAndGet(), gx, gy, th, s, precise || s != 0);
+            if (m.precise) m.preciseMap = preciseMap;
             m.forwardStart = forwardStart;
             m.poseSample = checked.sample;
             mission = m;
@@ -603,6 +648,52 @@ public class ManeuverService {
         }
     }
 
+    /** 页面草稿的 clear 只说明固定路线净空合格，保存时另验接入和地图版本。 */
+    public ParkingRouteStore.SavedBay verifyAndSaveParking(ParkingBay draft) throws Exception {
+        reserveParkingPreview();
+        try {
+            String map = mapController.navigationMapName();
+            if (draft == null || map == null || !map.equals(draft.mapName)) throw new Refused("地图已切换");
+            String revision = NarrowPassages.revision(mapController.passageDirectory(), map);
+            Map<String,Object> check = mapController.checkCustomParking(draft);
+            if (!Boolean.TRUE.equals(check.get("clear"))) throw new Refused("入库段净空不足，请调整车位");
+            ParkingBay bay = (ParkingBay) check.get("bay");
+            double[] entry = ParkingRouteStore.customRoute(bay).entry();
+            verifyEntrySpace(bay,entry);
+            checkPreviewController();
+            requireEntryMatch(planApproach(null, entry, null, check),entry);
+            synchronized (mapController) {
+                if (!map.equals(mapController.navigationMapName()) ||
+                        !revision.equals(NarrowPassages.revision(mapController.passageDirectory(), map)))
+                    throw new Refused("试算期间地图已变化，请重新试算");
+                return mapController.saveCustomParking(bay);
+            }
+        } finally { bridge.releasePreview(); }
+    }
+
+    private void verifyEntrySpace(ParkingBay bay, double[] entry) throws Refused {
+        if (bay.steps != null) return;
+        double[] c = bodyToMap(entry, CHASSIS_X, CHASSIS_Y);
+        double r = parkingRotationRadius(mapController.getGlobalFootprintPadding()) + ParkingBoxPlanner.ENTRY_RESERVE_M;
+        if (!mapController.knownFreeSweep(ParkingBoxPlanner.turningArea(c[0], c[1], r)))
+            throw new Refused("接入点靠墙或紧邻未知区，无法保留对正余量，请外移接入点或重新生成入库段");
+    }
+
+    private void requireEntryMatch(double[][] path, double[] entry) throws Refused {
+        if (path == null || path.length == 0 || !NavigationGeometry.finitePose(path[path.length-1])
+                || !atCorner(path[path.length-1],entry))
+            throw new Refused("接入路线未能对正入库起点，请调整接入点并重新试算");
+    }
+
+    public double[][] previewParkingEntry(Map<String,Object> check) throws Exception {
+        ParkingBay bay = (ParkingBay) check.get("bay");
+        double[] entry = ParkingRouteStore.customRoute(bay).entry();
+        verifyEntrySpace(bay,entry);
+        double[][] path = previewReturn(entry,check);
+        requireEntryMatch(path,entry);
+        return path;
+    }
+
     public double[][] previewReturn(double[] entry) throws java.io.IOException {
         return previewReturn(entry,null);
     }
@@ -610,6 +701,7 @@ public class ManeuverService {
     public double[][] previewReturn(double[] entry, Map<String,Object> details) throws java.io.IOException {
         reserveParkingPreview();
         try {
+            if (details!=null) checkPreviewController();
             return planApproach(null, entry, null, details);
         } finally {
             bridge.releasePreview();
@@ -744,7 +836,7 @@ public class ManeuverService {
     private CornerPlanner cornerPlanner() {
         double pad = mapController.getGlobalFootprintPadding();
         return new CornerPlanner(pad, corridorTightM, Math.min(corridorShiftMaxM,lateralMaxM),
-                lateralMarginM, parkingRotationRadius(pad), mapController::knownFreeSweep);
+                lateralMarginM, parkingRotationRadius(pad), mapController::knownFreeSweep, latticeTurnMargin(pad));
     }
 
     private boolean useLattice() {
@@ -918,7 +1010,7 @@ public class ManeuverService {
     private void executeLattice(Mission m) {
         try {
             if (isStale(m)) return;
-            if (!m.lattice.isEmpty()) checkParkingController();
+            if (!m.lattice.isEmpty()) checkParkingController(m);
             Zone recovery=m.lattice.size()==1 && m.lattice.get(0).wallRetreat?m.lattice.get(0):null;
             publishLattice(m.lattice);
             for (Zone part:m.lattice) {
@@ -966,8 +1058,10 @@ public class ManeuverService {
                 return;
             }
             if (m.parkingRoute!=null) worker.submit(()->runParkingRoute(m,true));
-            else if ((goalAlign && m.precise) || m.side!=0) worker.submit(()->runArrive(m));
+            else if (m.precise || m.side!=0) worker.submit(()->runArrive(m));
             else status(m,"done","State Lattice 路线已完成",true);
+        } catch (ReplanApproach offset) {
+            retryStoppedApproach(m,offset.getMessage());
         } catch (Aborted cancelled) {
             // Cancellation owns the stop.
         } catch (Exception error) {
@@ -975,6 +1069,32 @@ public class ManeuverService {
                 if (m.passageRunning) failDemo(m,(m.fixedLegStatus==null?"State Lattice":m.fixedLegStatus)+" 行驶中止："+error.getMessage());
                 else finishStopped(m,m.tracking,"State Lattice 复核未通过："+error.getMessage());
             }
+        }
+    }
+
+    // A completed FollowPath can stop inside its own XY tolerance but outside
+    // the next segment's entry tolerance. Never run that segment from a bad pose.
+    private void retryStoppedApproach(Mission m,String reason) {
+        if(isStale(m)) return;
+        try {
+            Zone previous=m.passage;
+            checkCornerSafety(m);
+            requireGuideCurrent(m,previous.mapName,previous.revision);
+            if(fixedBlocked() || bridge.hasOutstandingParkingPath())
+                throw new Refused("避障未解除或旧轨迹未结束");
+            synchronized(missionLock) {
+                checkDemoSafety(m);
+                hw.setParkingPathDirection(null);
+                hw.limitPassageRpm(Integer.MAX_VALUE);
+                m.approachRetried=true;
+                m.parkingControl=false; m.passageRunning=false; m.cornerActive=false;
+                m.passage=null; m.lattice=null; m.latticeLeg=false; m.fixedLegStatus=null;
+            }
+            status(m,"checking",reason+"，已停稳，按实际位置重新规划一次",true);
+            requireGuideCurrent(m,previous.mapName,previous.revision);
+            if(!startWithCorner(m) && !isStale(m)) finishStopped(m,m.tracking,"未获得可验证的接续路线");
+        } catch(Exception error) {
+            if(!isStale(m)) failDemo(m,"停稳重规划中止："+error.getMessage());
         }
     }
 
@@ -1033,7 +1153,15 @@ public class ManeuverService {
             throw new java.io.IOException("起点外框存在未知格，不能贴墙脱困");
         double limit=latticeReverseLimit();
         double release=releaseDistance(start,pad,limit,p->grid.clear(p) && mapController.knownFreeSweep(p));
-        if(!Double.isFinite(release)) throw new java.io.IOException("实车、侧面或后方净空不足，直退无法解除车头余量占用");
+        if(!Double.isFinite(release)) {
+            double[][] core=ParkingBay.sweptFootprint(start,0,0);
+            double[][] clearFront=ParkingBay.sweptFootprint(start,.05-pad,pad);
+            String veto=!grid.clear(core) || !mapController.knownFreeSweep(core) ? "实车范围命中障碍或未知格" :
+                    !grid.clear(clearFront) || !mapController.knownFreeSweep(clearFront)
+                            ? "保留车头 5 cm 和侧后余量后仍有占用" : "后退扫掠区受阻或超过倒车限距";
+            throw new java.io.IOException(veto+"，直退无法解除车头余量占用");
+        }
+        if (!rearCoverageVerified) throw new java.io.IOException("未确认车尾感知覆盖，不执行自动贴墙直退");
         double tolerance;
         try { tolerance=checkParkingController(); }
         catch(Refused e) { throw new java.io.IOException(e.getMessage(),e); }
@@ -1111,9 +1239,11 @@ public class ManeuverService {
         if(!initial.clear(initialOuter) || !mapController.knownFreeSweep(initialOuter))
             return planWallRelease(m,map,revision,start,pad,stop,initial);
         String reason="无可用倒车距离";
+        StringBuilder attempts=new StringBuilder();
         long began=System.nanoTime();
+        long startWindowNs=java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(bridge.shortPlanTimeoutMs()+500);
         for(double distance:new double[]{.4,.8}) {
-            if(distance>latticeReverseLimit() || System.nanoTime()-began>3500000000L) break;
+            if(distance>latticeReverseLimit() || System.nanoTime()-began>startWindowNs) break;
             requireGuideCurrent(m,map,revision);
             double[] back=retreatPose(start,distance);
             LatticeCollisionSnapshot snapshot=distance==.4?initial:freshGrid("后退扫掠检查");
@@ -1133,6 +1263,7 @@ public class ManeuverService {
                 tail=bridge.previewShortLattice(back,goal,"倒车后接入原目标");
             } catch(Nav2PreviewPlanner.NoRoute unavailable) {
                 reason=unavailable.getMessage();
+                attempts.append(fmt(distance)).append(" m 无可行路径，");
                 continue;
             }
             requireGuideCurrent(m,map,revision);
@@ -1162,6 +1293,7 @@ public class ManeuverService {
                 double[] current=bridge.getEstimatedMapPose();
                 if(!NavigationGeometry.finitePose(current) || !atCorner(current,start))
                     throw new java.io.IOException("倒车试算期间定位发生变化");
+                if (!rearCoverageVerified) throw new java.io.IOException("接续路线已试算，未确认车尾感知覆盖，不执行自动倒车脱困");
                 m.gridReady=false;
                 m.lattice=java.util.Collections.singletonList(part);
                 return joined;
@@ -1170,7 +1302,7 @@ public class ManeuverService {
                 status(m,"checking","倒车 "+fmt(distance)+" m 接续被拒绝："+reason,true);
             }
         }
-        throw new java.io.IOException("倒车接续复核未通过："+reason);
+        throw new java.io.IOException("倒车接续复核未通过："+attempts+reason);
     }
 
     private boolean wallClear(double[] start,double[] back,double pad,LatticeCollisionSnapshot grid) {
@@ -1179,7 +1311,69 @@ public class ManeuverService {
                 && NarrowPassages.retreatClear(start,back,pad,p->grid.clear(p) && mapController.knownFreeSweep(p));
     }
 
-    private void verifyWallRetreat(Zone part,double[] stopped) throws java.io.IOException,Refused {
+    static final double EDGE_RETREAT_M=.40;
+
+    static boolean edgeBlocked(double[] pose,double pad,double stop,double margin,LatticeCollisionSnapshot grid,
+                               java.util.function.Predicate<double[][]> known,
+                               java.util.function.Predicate<double[][]> free) {
+        if(!(pad>.05 && pad<=1 && stop>pad && Double.isFinite(stop))) return false;
+        double[][] body=ParkingBay.sweptFootprint(pose,0,pad);
+        if(!(margin>=0 && Double.isFinite(margin))) return false;
+        // Isolate the front strip, including both outer corners of the radar corridor.
+        // Expanding the entire body here would misclassify a parallel side wall.
+        double[][] nose=new double[4][2];
+        double dx=Math.cos(pose[2]),dy=Math.sin(pose[2]);
+        for(int i=0;i<4;i++) {
+            double side=(i==0 || i==3)?-1:1;
+            double along=ObstacleGuardService.FOOTPRINT_FRONT_M+(i<2?stop:0);
+            double lateral=side<0?-ObstacleGuardService.FOOTPRINT_RIGHT_M-margin:ObstacleGuardService.FOOTPRINT_LEFT_M+margin;
+            nose[i][0]=pose[0]+dx*along-dy*lateral;
+            nose[i][1]=pose[1]+dy*along+dx*lateral;
+        }
+        return grid.clear(body) && free.test(body) && grid.known(nose) && known.test(nose)
+                && !grid.clear(nose) && !free.test(nose);
+    }
+
+    // Only the short straight leg may run. The preview is discarded after stopping.
+    private Zone edgeRetreat(Mission m,String map,String revision,double[] start,double[] goal,double stop)
+            throws java.io.IOException {
+        double pad=mapController.getGlobalFootprintPadding();
+        double envelope;
+        try { envelope=EDGE_RETREAT_M+checkParkingController(); }
+        catch(Refused e) { throw new java.io.IOException(e.getMessage(),e); }
+        if(!(envelope<=latticeReverseLimit())) throw new java.io.IOException("边缘直退超出倒车上限");
+        double[] back=retreatPose(start,EDGE_RETREAT_M),end=retreatPose(start,envelope);
+        double[][] sweep=ParkingBay.sweptFootprint(end,envelope,pad);
+        if(!mapController.knownFreeSweep(sweep)) throw new java.io.IOException("边缘直退扫掠区非已知空闲");
+        double[][] tail=bridge.previewShortLattice(back,goal,"边缘直退后接回原目标");
+        if(tail==null || tail.length<2 || !atCorner(back,tail[0]))
+            throw new java.io.IOException("边缘直退后无完整接续路线");
+        tail[0]=back;
+        Zone onward=latticePart(map,revision,back,goal,tail);
+        checkContinuousReverse(envelope,onward.segments);
+        LatticeCollisionSnapshot grid=freshGrid("边缘直退复核");
+        if(!edgeBlocked(start,pad,stop,guard.corridorMargin(),grid,mapController::knownRetreatArea,mapController::knownFreeSweep)
+                || !grid.clear(sweep) || stop!=hw.getObstacleStopDistance())
+            throw new java.io.IOException("前缘占用已变化或后方净空不足");
+        CornerPlanner checks=new CornerPlanner(pad,corridorTightM,Math.min(corridorShiftMaxM,lateralMaxM),
+                lateralMarginM,parkingRotationRadius(pad),grid::clear,latticeTurnMargin(pad));
+        NarrowPassages.validateSegments(onward,pad,mapController.navigationTurnRadiusM(),grid::clear,checks,false);
+        RouteRadar radar=new RouteRadar(guard,grid,stop);
+        if(!radar.clearDeparture(start,end,true) || !radar.clear(onward.segments))
+            throw new java.io.IOException(radar.rejection);
+        radar.requireCurrent(guard,hw.getObstacleStopDistance());
+        requireGuideCurrent(m,map,revision);
+        Zone part=latticePart(map,revision,start,end,new double[][]{start,end},true);
+        checkContinuousReverse(0,part.segments);
+        part.releaseM=EDGE_RETREAT_M;
+        part.edgeGoal=goal;
+        part.edgeStop=stop;
+        part.edgeGrid=grid;
+        return part;
+    }
+
+    private void verifyWallRetreat(Mission m,Zone part,double[] stopped) throws java.io.IOException,Refused {
+        if (!rearCoverageVerified) throw new Refused("未确认车尾感知覆盖，拒绝贴墙直退");
         LatticeCollisionSnapshot grid=freshGrid("贴墙直退发车前复核");
         double[] current=bridge.getEstimatedMapPose();
         if(!NavigationGeometry.finitePose(current) || !atCorner(current,part.entry)
@@ -1187,6 +1381,18 @@ public class ManeuverService {
             throw new Refused("停稳后定位仍在变化，未执行直退");
         double pad=mapController.getGlobalFootprintPadding();
         double[][] outer=ParkingBay.sweptFootprint(current,0,pad);
+        if(part.edgeGoal!=null) {
+            if(!rearCoverageVerified || !edgeBlocked(current,pad,part.edgeStop,guard.corridorMargin(),grid,
+                    mapController::knownRetreatArea,mapController::knownFreeSweep))
+                throw new Refused("前缘直退条件已变化");
+            bridge.reservePreview();
+            try {
+                Zone checked=edgeRetreat(m,part.mapName,part.revision,current,part.edgeGoal,part.edgeStop);
+                part.entry=checked.entry; part.exit=checked.exit;
+                part.segments=checked.segments; part.edgeGrid=checked.edgeGrid;
+            } finally { bridge.releasePreview(); }
+            return;
+        }
         if(grid.clear(outer) && mapController.knownFreeSweep(outer)) {
             part.releaseM=0;
             return;
@@ -1229,14 +1435,15 @@ public class ManeuverService {
 
     // The global goal of a parking mission is the entry pose. The recorded
     // inbound legs remain separate, and must never be shortened by this search.
-    private double[][] stagedParking(Mission m,double[] goal,Map<String,Object> details)
+    private double[][] stagedParking(Mission m,double[] goal,Map<String,Object> details,boolean ordinary)
             throws java.io.IOException {
         if(!enabled || rotationSafety==null || !useLattice() || !corridorShift) return null;
-        if(m!=null && (m.parkingRoute==null || m.outbound || m.demo!=null || m.forwardStart
+        if(m!=null && ((!ordinary && m.parkingRoute==null) || m.outbound || m.demo!=null || m.forwardStart
                 || m.cornerActive || m.passage!=null || isStale(m))) return null;
         double[] start=bridge.getEstimatedMapPose();
         if(!NavigationGeometry.finitePose(start) || !NavigationGeometry.finitePose(goal)
-                || Math.abs(wrap(goal[2]-start[2]))<Math.toRadians(60)) return null;
+                || atCorner(start,goal)
+                || (ordinary && Math.abs(wrap(goal[2]-start[2]))<Math.toRadians(60))) return null;
         double stop=hw.getObstacleStopDistance(),shift=Math.min(corridorShiftMaxM,lateralMaxM);
         if(!(shift>0 && stop>0 && Double.isFinite(stop) && latticeReverseLimit()>.32)) return null;
         String map=mapController.navigationMapName();
@@ -1246,9 +1453,10 @@ public class ManeuverService {
         List<Zone> zones=m==null?NarrowPassages.load(dir,map):m.zones;
         if(!zones.isEmpty()) return null; // retain mandatory passage routing
         checkLatticeGrid();
-        if(m!=null) status(m,"checking","固定回库：搜索沿通道行驶、转向并接入车位入口的完整路线",true);
+        if(m!=null) status(m,"checking",ordinary?"普通目标：试算分阶段转向接入路线":
+                "固定回库：搜索沿通道行驶、转向并接入车位入口的完整路线",true);
         LatticeCollisionSnapshot snapshot=freshGrid("固定回库分阶段搜索");
-        RouteRadar radar=new RouteRadar(guard,snapshot,stop,true);
+        RouteRadar radar=new RouteRadar(guard,snapshot,stop,!ordinary);
         double pad=mapController.getGlobalFootprintPadding(),radius=mapController.navigationTurnRadiusM();
         if(!(radius>0 && Double.isFinite(radius))) return null;
         long deadline=System.nanoTime()+2500000000L;
@@ -1295,7 +1503,7 @@ public class ManeuverService {
         CornerPlanner verify=new CornerPlanner(pad,corridorTightM,shift,lateralMarginM,
                 parkingRotationRadius(pad),fresh::clear,latticeTurnMargin(pad));
         NarrowPassages.validateSegments(part,pad,radius,fresh::clear,verify,false);
-        RouteRadar finalRadar=new RouteRadar(guard,fresh,stop,true);
+        RouteRadar finalRadar=new RouteRadar(guard,fresh,stop,!ordinary);
         if(!finalRadar.clear(part.segments,lateralMarginM)) throw new java.io.IOException(finalRadar.rejection);
         radar.requireCurrent(guard,hw.getObstacleStopDistance());
         double[] current=bridge.getEstimatedMapPose();
@@ -1313,7 +1521,8 @@ public class ManeuverService {
         if(m!=null) {
             m.gridReady=false;
             m.lattice=java.util.Collections.singletonList(part);
-            status(m,"checking","分阶段回库路线通过复核，共 "+part.segments.length+" 段，到达入口后按固定路线入库",true);
+            status(m,"checking",ordinary?"分阶段转向路线通过复核，共 "+part.segments.length+" 段":
+                    "分阶段回库路线通过复核，共 "+part.segments.length+" 段，到达入口后按固定路线入库",true);
         }
         return result;
     }
@@ -1327,12 +1536,18 @@ public class ManeuverService {
                 double[][] path=afterRelease(m,goal,map);
                 if(path!=null) return path;
             }
-            double[][] staged=stagedParking(m,goal,details);
+            double[][] staged=stagedParking(m,goal,details,false);
             if(staged!=null) return staged;
-            return primaryApproach(m,goal,map,details);
+            return primaryApproach(m,goal,map,details,true);
         } catch(java.io.IOException | InvalidLatticeMotion rejected) {
             Nav2PreviewPlanner.BlockedPose blocked=rejected instanceof Nav2PreviewPlanner.BlockedPose
                     ? (Nav2PreviewPlanner.BlockedPose)rejected : null;
+            if(m!=null && m.parkingRoute==null && m.zones.isEmpty() && m.passage==null
+                    && (rejected instanceof Nav2PreviewPlanner.NoRoute || rejected instanceof GuideRejected
+                        || rejected instanceof InvalidLatticeMotion)) {
+                double[][] staged=stagedParking(m,goal,details,true);
+                if(staged!=null) return staged;
+            }
             if(!canPreviewRetreat(m) || !((blocked!=null && blocked.start) || rejected instanceof Nav2PreviewPlanner.NoRoute
                     || rejected instanceof InvalidLatticeMotion || rejected instanceof GuideRejected)) throw rejected;
             try { return retreatPlan(m,goal,map); }
@@ -1353,7 +1568,27 @@ public class ManeuverService {
         GuideRejected(String message,Throwable cause) { super(message,cause); }
     }
 
-    private double[][] primaryApproach(Mission m,double[] goal,String map,Map<String,Object> details)
+    // 只在普通目标尚未发车时重试一次。旧路线、旧净空和旧定位均不能用于第二次放行。
+    private boolean refreshGuide(Mission m,String map,String revision,String reason) throws java.io.IOException {
+        if (m.tracking!=null || m.waitingSinceNs!=0 || m.forwardStart || m.parkingControl || m.lattice!=null
+                || m.passage!=null || m.plannedCorner!=null || !m.zones.isEmpty() || fixedBlocked()) return false;
+        requireGuideCurrent(m,map,revision);
+        status(m,"checking",reason+"，保持停车，刷新定位和雷达帧后重新试算一次",true);
+        try {
+            refreshStoppedPlan(m,null);
+        } catch (Aborted e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new java.io.IOException("自动复核被中断",e);
+        } catch (Exception e) {
+            throw new java.io.IOException(reason+"，停车复核未通过："+e.getMessage(),e);
+        }
+        requireGuideCurrent(m,map,revision);
+        return true;
+    }
+
+    private double[][] primaryApproach(Mission m,double[] goal,String map,Map<String,Object> details,boolean allowRefresh)
             throws java.io.IOException {
         if (m!=null) m.gridReady=false;
         if (!useLattice()) return gridApproach(m,goal,map,details);
@@ -1367,6 +1602,10 @@ public class ManeuverService {
         try {
             grid=bridge.previewGuide(start,goal);
             if (grid==null || grid.length==0) throw new java.io.IOException("GridBased 未返回引导路线");
+        } catch (Nav2PreviewPlanner.GuideUnavailable unavailable) {
+            if (allowRefresh && refreshGuide(m,map,revision,"Nav2 规划服务暂不可用"))
+                return primaryApproach(m,goal,map,details,false);
+            throw unavailable;
         } catch (Nav2PreviewPlanner.NoRoute missing) {
             noGrid=missing;
         }
@@ -1462,6 +1701,8 @@ public class ManeuverService {
             requireGuideCurrent(m,map,revision);
             if(gridReason!=null) {
                 String message="GridBased "+gridReason+"。备选路线未通过："+rejected.getMessage();
+                if (allowRefresh && refreshGuide(m,map,revision,message))
+                    return primaryApproach(m,goal,map,details,false);
                 if(rejected instanceof Nav2PreviewPlanner.NoRoute || rejected instanceof InvalidLatticeMotion)
                     throw new GuideRejected(message,rejected);
                 throw new java.io.IOException(message,rejected);
@@ -1881,9 +2122,10 @@ public class ManeuverService {
         double[] staging = route.entry();
         synchronized (mapController) {
             synchronized (missionLock) {
-                if (passages.teaching() || isRunning() || bridge.planningPreview() || bridge.hasOutstandingParkingPath()) {
-                    throw new IllegalStateException("已有导航或固定轨迹任务，请先确认已停止");
-                }
+                if (passages.teaching()) throw new IllegalStateException("请先结束窄弯示教");
+                if (isRunning()) throw new IllegalStateException("上一导航任务仍在运行，请先取消");
+                if (bridge.planningPreview()) throw new IllegalStateException("正在试算路线，请等待试算结束");
+                checkFailedPathStopped();
                 if (customBay(route)) {
                     double total=0;
                     for (Segment leg:route.segments) {
@@ -2058,7 +2300,7 @@ public class ManeuverService {
             // Rebuild from the paired standstill pose rather than the pose before
             // cancellation/AMCL settling. Never reuse the old swept rectangle.
             requireGuideCurrent(m,m.passage.mapName,m.passage.revision);
-            verifyWallRetreat(m.passage,stopped);
+            verifyWallRetreat(m,m.passage,stopped);
             if(m.passage.releaseM==0) return stopped;
             segments=m.passage.segments;
             publishLattice(m.lattice);
@@ -2095,8 +2337,19 @@ public class ManeuverService {
                 default: throw new Refused("未知入库动作");
             }
             stopped = awaitParkingStandstill(m);
-            if(!(m.latticeLeg && m.passage!=null && m.passage.wallRetreat))
-                requireParkingPose(stopped, end, 0.32);
+            if(!(m.latticeLeg && m.passage!=null && m.passage.wallRetreat)) {
+                try { requireParkingPose(stopped,end,.32); }
+                catch(Refused offset) {
+                    if(m.latticeLeg && m.passage!=null && m.passage.box==null && m.zones.isEmpty()
+                            && !m.outbound && m.demo==null && !m.forwardStart && !m.approachRetried
+                            && i+1<segments.length && "previewForward".equals(leg.mode)
+                            && nearStoppedWaypoint(stopped,end)) {
+                        checkDemoFootprint(stopped);
+                        throw new ReplanApproach(offset.getMessage());
+                    }
+                    throw offset;
+                }
+            }
         }
         return stopped;
     }
@@ -2128,23 +2381,95 @@ public class ManeuverService {
     }
 
     private double checkParkingController() throws Refused {
+        return checkParkingController(null);
+    }
+
+    private com.google.gson.JsonArray controllerParameters(String... keys) throws Refused {
         JsonObject args = new JsonObject();
         com.google.gson.JsonArray names = new com.google.gson.JsonArray();
-        names.add("FollowPath.allow_reversing");
-        names.add("FollowPath.use_collision_detection");
-        names.add("general_goal_checker.xy_goal_tolerance");
+        for (String key : keys) names.add(key);
         args.add("names", names);
         JsonObject response = bridge.callService("/controller_server/get_parameters",
                 "rcl_interfaces/srv/GetParameters", args, 2000);
-        com.google.gson.JsonArray values = response == null ? null : response.getAsJsonArray("values");
-        if (values == null || values.size() != 3
-                || !values.get(0).getAsJsonObject().get("bool_value").getAsBoolean()
-                || !values.get(1).getAsJsonObject().get("bool_value").getAsBoolean()
-                || !(values.get(2).getAsJsonObject().get("double_value").getAsDouble() > 0)
-                || values.get(2).getAsJsonObject().get("double_value").getAsDouble() > 0.32) {
-            throw new Refused("当前轨迹控制器的倒车、碰撞检查或停车容差不适用于本路线");
+        if (localizationTrace != null) {
+            Map<String,Object> event = new java.util.LinkedHashMap<>();
+            Mission owner = mission;
+            if (owner != null && !isStale(owner)) event.put("missionId",owner.id);
+            event.put("names",java.util.Arrays.asList(keys));
+            event.put("response",response == null ? null : response.toString());
+            localizationTrace.event("navigation-controller",event);
         }
-        return values.get(2).getAsJsonObject().get("double_value").getAsDouble();
+        if (response == null || !response.has("values") || !response.get("values").isJsonArray())
+            throw new Refused("控制器参数读取失败，请检查 Nav2 连接和服务：" + names);
+        com.google.gson.JsonArray values = response.getAsJsonArray("values");
+        if (values.size() != keys.length)
+            throw new Refused("控制器仅返回 " + values.size() + "/" + keys.length + " 项，请检查参数是否已声明：" + names);
+        return values;
+    }
+
+    /** 控制器不兼容时更换接入点没有作用，保留原车位和入口。 */
+    public static final class ParkingControllerUnavailable extends java.io.IOException {
+        ParkingControllerUnavailable(Exception cause) {
+            super("回库控制器复核未通过，请先核对 Nav2 控制器配置和连接，无需移动接入点："+cause.getMessage(),cause);
+        }
+    }
+
+    private void checkPreviewController() throws ParkingControllerUnavailable {
+        try {
+            checkParkingController(null,useLattice());
+        } catch (Refused | RuntimeException e) {
+            throw new ParkingControllerUnavailable(e);
+        }
+    }
+
+    private double checkParkingController(Mission approach) throws Refused {
+        return checkParkingController(approach,approach!=null);
+    }
+
+    private double checkParkingController(Mission approach,boolean checkPlugins) throws Refused {
+        return checkParkingController(approach,checkPlugins,false);
+    }
+
+    private double checkParkingController(Mission approach,boolean checkPlugins,boolean requirePrecise) throws Refused {
+        // 旧配置可能没有接近段插件。先确认必需参数，再按实际加载的插件读取容差。
+        com.google.gson.JsonArray values = controllerParameters("FollowPath.allow_reversing",
+                "FollowPath.use_collision_detection", "general_goal_checker.xy_goal_tolerance");
+        try {
+            if (!values.get(0).getAsJsonObject().get("bool_value").getAsBoolean())
+                throw new Refused("控制器未允许倒车，检查 FollowPath.allow_reversing");
+            if (!values.get(1).getAsJsonObject().get("bool_value").getAsBoolean())
+                throw new Refused("控制器未开启碰撞检查，检查 FollowPath.use_collision_detection");
+            double tolerance = values.get(2).getAsJsonObject().get("double_value").getAsDouble();
+            if (!(tolerance > 0 && tolerance <= 0.32))
+                throw new Refused("general_goal_checker.xy_goal_tolerance=" + tolerance + "，需大于 0 且不超过 0.32 m");
+            if (!checkPlugins) return tolerance;
+            if (approach!=null) approach.approachChecker = false;
+            com.google.gson.JsonArray plugins = controllerParameters("goal_checker_plugins")
+                    .get(0).getAsJsonObject().getAsJsonArray("string_array_value");
+            boolean general = false, precise = false;
+            for (com.google.gson.JsonElement plugin : plugins) {
+                general |= "general_goal_checker".equals(plugin.getAsString());
+                precise |= "approach_goal_checker".equals(plugin.getAsString());
+            }
+            if (!general) throw new Refused("控制器未加载 general_goal_checker，请核对 Nav2 配置");
+            if (requirePrecise && !precise)
+                throw new Refused("未加载 approach_goal_checker，请停车后重新加载地图并重启 Nav2");
+            if (precise) {
+                double value = controllerParameters("approach_goal_checker.xy_goal_tolerance")
+                        .get(0).getAsJsonObject().get("double_value").getAsDouble();
+                if (requirePrecise && !(value>0 && value<=PRECISE_LONG_M))
+                    throw new Refused("approach_goal_checker.xy_goal_tolerance="+value+"，精停要求大于 0 且不超过 0.08 m");
+                if (!(value > 0 && value <= 0.10))
+                    throw new Refused("approach_goal_checker.xy_goal_tolerance=" + value + "，需大于 0 且不超过 0.10 m");
+                if (approach!=null) {
+                    approach.approachTolerance = value;
+                    approach.approachChecker = true;
+                }
+            }
+            return tolerance;
+        } catch (RuntimeException invalid) {
+            throw new Refused("控制器参数格式异常，请检查倒车、碰撞检查及停车插件配置");
+        }
     }
 
     private void checkParkingSweep(double[] start, double distance) throws Refused {
@@ -2154,14 +2479,29 @@ public class ManeuverService {
         }
     }
 
+    static boolean nearStoppedWaypoint(double[] pose,double[] target) {
+        // Only eligible to discard the old route and replan. Use the controller's
+        // XY ceiling and tracking heading bound, never as an arrival tolerance.
+        return NavigationGeometry.finitePose(pose) && NavigationGeometry.finitePose(target)
+                && centerDistance(pose,target)<=.32 && Math.abs(parkingOffset(target,pose,true))<=.20
+                && Math.hypot(pose[0]-target[0],pose[1]-target[1])<=.35
+                && Math.abs(wrap(pose[2]-target[2]))<=Math.toRadians(10);
+    }
+
     private static void requireParkingPose(double[] pose, double[] target, double longitudinalTolerance) throws Refused {
-        if (pose == null
-                || Math.abs(projectedOffset(target[2], pose[0]-target[0], pose[1]-target[1], false)) > longitudinalTolerance
+        if(!NavigationGeometry.finitePose(pose) || !NavigationGeometry.finitePose(target))
+            throw new Refused("停车位姿无效");
+        if (Math.abs(projectedOffset(target[2], pose[0]-target[0], pose[1]-target[1], false)) > longitudinalTolerance
                 || Math.abs(projectedOffset(target[2], pose[0]-target[0], pose[1]-target[1], true)) > 0.12
                 || Math.abs(parkingOffset(target, pose, false)) > longitudinalTolerance
                 || Math.abs(parkingOffset(target, pose, true)) > 0.12
                 || Math.abs(wrap(pose[2] - target[2])) > Math.toRadians(2)) {
-            throw new Refused("车未停到路线点位或车头未对正");
+            throw new Refused(String.format(java.util.Locale.ROOT,
+                    "车未停到路线点位或车头未对正：底盘纵向 %.3f m、横向 %.3f m，雷达纵向 %.3f m、横向 %.3f m，航向 %.2f°",
+                    parkingOffset(target,pose,false),parkingOffset(target,pose,true),
+                    projectedOffset(target[2],pose[0]-target[0],pose[1]-target[1],false),
+                    projectedOffset(target[2],pose[0]-target[0],pose[1]-target[1],true),
+                    Math.toDegrees(wrap(pose[2]-target[2]))));
         }
     }
 
@@ -2267,6 +2607,7 @@ public class ManeuverService {
     private static final class FixedObstacle extends RuntimeException {}
     private void fixedManeuver(Mission m,double[] pose,double[] end,boolean turn,double radians) throws Exception {
         double original=turn?radians:parkingOffset(pose,end,true);
+        boolean waitedForCoverage=false;
         while (true) {
             if (m.cornerActive) checkCornerSafety(m); else checkDemoSafety(m);
             double left=turn?wrap(end[2]-pose[2]):parkingOffset(pose,end,true);
@@ -2275,6 +2616,18 @@ public class ManeuverService {
                 throw new Refused("固定机动偏离原方向");
             try {
                 if (fixedBlocked()) throw new FixedObstacle();
+                if (turn && !waitedForCoverage && Boolean.TRUE.equals(rotationCheck(false,left).get("coverageInsufficient"))) {
+                    // 只在尚未下发旋转时等待一次。重新取停稳位姿，再计算剩余角度和地图扫掠。
+                    waitedForCoverage=true;
+                    if (!rotationAvailable(m,left)) {
+                        if (fixedBlocked()) throw new FixedObstacle();
+                        throw new Refused("固定旋转前未确认有效点云或扫掠净空");
+                    }
+                    double[] refreshed=m.parkingControl ? awaitParkingStandstill(m) : cornerStandstill(m);
+                    requireParkingPose(refreshed,pose,.12);
+                    pose=refreshed;
+                    continue;
+                }
                 if (turn) rotate(m,pose,left,false);
                 else lateralMove(m,left,pose);
                 return;
@@ -2282,7 +2635,7 @@ public class ManeuverService {
                 pose=waitFixedClear(m,null,()->{
                     double[] current=bridge.getEstimatedMapPose();
                     if (turn) return NavigationGeometry.finitePose(current) &&
-                            Boolean.TRUE.equals(rotationCheck(m,wrap(end[2]-current[2])).get("canRotate"));
+                            Boolean.TRUE.equals(rotationCheck(false,wrap(end[2]-current[2])).get("canRotate"));
                     return NavigationGeometry.finitePose(current) && (left>0?guard.getLeftClearanceM():guard.getRightClearanceM())
                             >= Math.abs(parkingOffset(current,end,true))+lateralMarginM;
                 },()->{
@@ -2290,9 +2643,9 @@ public class ManeuverService {
                     if(!NavigationGeometry.finitePose(current)) return "等待有效定位，无法复核剩余机动";
                     if(turn) {
                         double angle=wrap(end[2]-current[2]);
-                        Map<String,Object> rc=rotationCheck(m,angle);
+                        Map<String,Object> rc=rotationCheck(false,angle);
                         return Boolean.TRUE.equals(rc.get("canRotate")) ? null :
-                                String.format(java.util.Locale.ROOT,"剩余转角 %.1f°，%s，扫转圆安全余量 %.2f m",
+                                String.format(java.util.Locale.ROOT,"剩余转角 %.1f°，%s，车身扫掠安全余量 %.2f m",
                                         Math.toDegrees(angle),rc.get("message"),rotationSafety.turnMargin());
                     }
                     return sideReason(left>0,Math.abs(parkingOffset(current,end,true)));
@@ -2480,11 +2833,15 @@ public class ManeuverService {
         if(!NavigationGeometry.finitePose(odom) || !NavigationGeometry.finitePose(map) ||
                 centerDistance(map,segment.points[0])>.01 || Math.abs(wrap(map[2]-segment.points[0][2]))>Math.toRadians(.25))
             throw new Refused("贴墙直退缺少已配对的起点定位");
+        Zone releasePart=m.passage;
+        java.util.function.BiPredicate<Double,Double> wall=mapController.retreatWall(releasePart.mapName);
+        if(releasePart.edgeGoal!=null) wall=wall.and(releasePart.edgeGrid::lethalAt);
         ObstacleGuardService.WallRelease token=new ObstacleGuardService.WallRelease(map,odom,segment.distanceM,
                 ()->mission==m && !m.aborted && !m.finished && m.fixedMotion<0 && m.passageRunning
+                        && rearCoverageVerified && (releasePart.edgeGoal==null || releasePart.edgeStop==hw.getObstacleStopDistance())
                         && hw.straightReleaseReady() && hw.hasFreshFeedback() && bridge.getOdomPose(300)!=null
                         && !hw.isEmergencyStopActive() && !hw.isTestActive() && !hw.isPlcFaultActive(),
-                mapController.retreatWall(m.passage.mapName));
+                wall,releasePart.edgeStop);
         synchronized(missionLock) {
             checkDemoSafety(m);
             hw.setStraightRelease(true);
@@ -2556,7 +2913,7 @@ public class ManeuverService {
                 double[] origin=segment.points[0];
                 double along=-parkingOffset(origin,pose,false);
                 double pad=mapController.getGlobalFootprintPadding();
-                double front=Math.min(pad,.05+Math.max(0,along));
+                double front=m.passage.edgeGoal!=null?pad:Math.min(pad,.05+Math.max(0,along));
                 if(along<-.01 || along>segment.distanceM+.03 || Math.abs(parkingOffset(origin,pose,true))>.02
                         || Math.abs(wrap(pose[2]-origin[2]))>Math.toRadians(.5)
                         || !mapController.knownFreeSweep(ParkingBay.sweptFootprint(pose,front-pad,pad)))
@@ -2594,7 +2951,10 @@ public class ManeuverService {
                     m.parkingControl=true;
                     if (fixed) hw.startFixedReverse(budget);
                     else hw.setParkingPathDirection(direction);
-                    result=bridge.followParkingPath(parkingPathGoal(remaining));
+                    JsonObject pathGoal=parkingPathGoal(remaining);
+                    if(m.latticeLeg && m.approachChecker && m.passage!=null && !m.passage.wallRetreat)
+                        pathGoal.addProperty("goal_checker_id","approach_goal_checker");
+                    result=bridge.followParkingPath(pathGoal);
                     status(m,"navigating",m.fixedLegStatus!=null?m.fixedLegStatus:direction>0?"沿固定直线出库":"沿固定直线倒回车位",true);
                 }
             }
@@ -2855,6 +3215,23 @@ public class ManeuverService {
         }
     }
 
+    private volatile long failedPathStopMs;
+
+    private void checkFailedPathStopped() {
+        bridge.recheckParkingStop();
+        if (bridge.hasOutstandingParkingPath())
+            throw new IllegalStateException("上一段 FollowPath 尚未确认结束，请检查控制器终态和 PLC 零速反馈");
+        long since=failedPathStopMs;
+        if (since==0) return;
+        RobotHardwareService.PlcStatus fb=hw.readStatus();
+        if (hw.isEmergencyStopActive() || hw.isPlcFaultActive() || !hw.hasFreshFeedback()
+                || fb.getSampledAtMs()<=since || fb.isFault() || fb.isWalking() || fb.getFeedbackSpeed()!=0
+                || fb.getFeedbackMotorRpm()!=0 || hw.getCurrentMode()!=RobotHardwareService.DriveMode.STOP
+                || hw.getLastRpm()!=0 || fb.isExternalStop() || fb.isFaultEmergencyStop() || fb.isFaultBumper())
+            throw new IllegalStateException("上次固定轨迹中止，需确认急停已解除并收到新的 PLC 停稳反馈");
+        failedPathStopMs=0;
+    }
+
     private void failDemo(Mission m, String reason) {
         synchronized (missionLock) {
             if (isStale(m)) return;
@@ -2871,8 +3248,11 @@ public class ManeuverService {
 
     private void haltParkingPath(Mission m) {
         if (m.passageRunning) hw.limitPassageRpm(Integer.MAX_VALUE);
+        if (m.parkingControl || (m.passageRunning && bridge.hasOutstandingParkingPath())) {
+            failedPathStopMs=System.currentTimeMillis();
+            bridge.cancelParkingPath();
+        }
         if (!m.parkingControl) return;
-        bridge.cancelParkingPath();
         try {
             hw.setParkingPathDirection(null);
             m.parkingControl = false;
@@ -2904,11 +3284,15 @@ public class ManeuverService {
         return center ? bodyToMap(p, -ObstacleGuardService.CHASSIS_X, -ObstacleGuardService.CHASSIS_Y) : p;
     }
 
-    private double[] findGoalFit(double x, double y, double base, double side, boolean fixedHeading, boolean center) {
+    private double[] findGoalFit(double x, double y, double base, double side, boolean fixedHeading, boolean center, boolean precise) {
         List<double[]> cands = new java.util.ArrayList<>();   // {dThetaDeg, dLat, score}
         double[] lats = fixedHeading ? new double[]{0, -0.05, 0.05, -0.1, 0.1, -0.15, 0.15, -0.2, 0.2}
                                      : new double[]{0, -0.1, 0.1, -0.2, 0.2};
         int maxDeg = fixedHeading ? 6 : 180, stepDeg = fixedHeading ? 1 : 3;
+        if (precise) {
+            lats = new double[]{0};
+            if (fixedHeading) maxDeg = 0;
+        }
         for (int d = -maxDeg; d <= maxDeg; d += stepDeg) {
             for (double lat : lats) {
                 // 1° 朝向 ≈ 0.05m 横向的代价，都往"改得最少"排
@@ -3068,7 +3452,9 @@ public class ManeuverService {
             m.request = null;
             m.tracking = new TrackingLeg(bodyToMap(new double[]{sx, sy, heading}, CHASSIS_X, CHASSIS_Y), retry);
             m.waitingSinceNs = sentNs;
-            navigation.sendNavigationGoal(sx, sy, heading);
+            if (m.precise && m.passage==null && corner==null)
+                navigation.sendNavigationGoal(sx,sy,heading,true);
+            else navigation.sendNavigationGoal(sx, sy, heading);
             status(m, "navigating", retry > 0 ? "已停稳，重新规划原目标（" + retry + "/" + wallReplanAttempts + "），等待安全轨迹"
                     : m.passage!=null ? "导航至通行区入口 · "+m.passage.name
                     : corner != null ? "导航至弯前停车点，计划"+corner.description()+"，再前往原目标"
@@ -3096,8 +3482,17 @@ public class ManeuverService {
         // /plan 计数也包含旧路径，只有实时保护确认本段终点后才算收到有效路径。
         if (leg != null && (leg.stopping || leg.received)) return;
         if ((m.demo != null || m.parkingRoute != null) && m.diagnostics.plans > 0) return;
-        if (canReplan(m, leg)) {
-            pauseForReplan(m, leg, "等待首条路径超时");
+        if (leg != null && m.demo == null && m.parkingRoute == null) {
+            if (m.firstPlanResends >= wallReplanAttempts) {
+                synchronized (m) {
+                    if (isStale(m) || m.tracking!=leg || m.waitingSinceNs!=sentNs || leg.received || leg.stopping) return;
+                    leg.stopping=true;
+                    leg.firstPlanTimeout=true;
+                }
+                finishStopped(m, leg, "等待首条路径超时，已达到重发上限");
+                return;
+            }
+            pauseForReplan(m, leg, "等待首条路径超时", false, true);
             return;
         }
         if (leg != null && (leg.retry > 0 || m.demo != null || m.parkingRoute != null)) {
@@ -3133,7 +3528,7 @@ public class ManeuverService {
                 pauseForReplan(m, leg, "Nav2 本轮未通过" + m.diagnostics.summary(), hw.isObstacleOverride());
                 return;
             }
-            if (leg != null && (leg.stopping || leg.retry > 0)) {
+            if (leg != null && (leg.stopping || leg.retry > 0 || m.firstPlanResends > 0)) {
                 if (stampNs < m.waitingSinceNs) return;
                 if (leg.stopping) {
                     leg.cancelled = status == 5 || status == 6;
@@ -3146,7 +3541,7 @@ public class ManeuverService {
                     return;
                 }
             }
-            if (stampNs < m.waitingSinceNs - (m.cornerTried || m.demo != null || m.parkingRoute != null ? 0 : 2_000_000_000L)) return;
+            if (stampNs < m.waitingSinceNs - (m.precise || m.cornerTried || m.demo != null || m.parkingRoute != null ? 0 : 2_000_000_000L)) return;
             m.waitingSinceNs = 0;
             m.request = null;
             hw.sendVelocity(0, 0, true);
@@ -3176,7 +3571,7 @@ public class ManeuverService {
         if (status == 4) {
             if (m.forwardStart) {
                 worker.submit(() -> finishStopped(m, m.tracking, "尚未驶离起点尾角，禁止原地对位"));
-            } else if (enabled && ((goalAlign && m.precise) || m.side != 0)) {
+            } else if (m.precise || m.side != 0) {
                 worker.submit(() -> runArrive(m));
             } else {
                 status(m, "done", "到达目标", true);
@@ -3188,45 +3583,122 @@ public class ManeuverService {
         }
     }
 
-    private void runArrive(Mission m) {
+    private static final double PRECISE_LONG_M = 0.08;
+
+    static boolean alignedCenter(double[] target, double[] actual, double lateral, double yawDeg) {
+        return NavigationGeometry.finitePose(target) && NavigationGeometry.finitePose(actual)
+                && Math.abs(parkingOffset(target,actual,false)) <= PRECISE_LONG_M
+                && Math.abs(parkingOffset(target,actual,true)) <= lateral
+                && Math.abs(wrap(target[2]-actual[2])) <= Math.toRadians(yawDeg);
+    }
+
+    private static String alignmentError(double[] target, double[] p) {
+        return String.format(java.util.Locale.ROOT, "底盘中心纵向偏差 %+.3f m，横向偏差 %+.3f m，朝向偏差 %+.2f°",
+                parkingOffset(target,p,false),parkingOffset(target,p,true),Math.toDegrees(wrap(p[2]-target[2])));
+    }
+
+    private void requirePreciseController(Mission m) throws Refused {
+        checkParkingController(m,true,true);
+    }
+
+    // 单次短直线修正。只能使用接近段控制器、普通倒车额度和实时雷达，禁止借用入库或贴墙放行。
+    private double[] longitudinalCorrection(Mission m,double[] target) throws Exception {
+        String map = m.preciseMap;
+        String revision = NarrowPassages.revision(mapController.passageDirectory(),map);
+        requirePreciseController(m);
+        double[] p = cornerStandstill(m);
+        if (Math.abs(parkingOffset(target,p,false)) <= PRECISE_LONG_M) return p;
+        double dx = parkingOffset(p,target,false);
+        if (!Double.isFinite(dx) || Math.abs(dx) > .50 || Math.abs(dx) <= m.approachTolerance
+                || Math.abs(wrap(p[2]-target[2])) > Math.toRadians(yawTolDeg))
+            throw new Refused("超出单次直线纠偏范围，" + alignmentError(target,p));
+        if (dx < 0 && (!rearCoverageVerified || !hw.allowsParkingReverse(-dx)))
+            throw new Refused("后方覆盖或普通倒车额度未确认，禁止倒退纠偏");
+        double[] end = retreatPose(p,-dx);
+        double[] rear = dx > 0 ? p : end;
+        double pad = mapController.getGlobalFootprintPadding();
+        double[][] sweep = ParkingBay.sweptFootprint(rear,Math.abs(dx),pad);
+        LatticeCollisionSnapshot grid = freshGrid("精确停车直线纠偏");
+        if (!mapController.knownFreeSweep(sweep) || !grid.clear(sweep))
+            throw new Refused("纵向纠偏扫掠区被占用或存在未知格");
+        RouteRadar radar = new RouteRadar(guard,grid,hw.getObstacleStopDistance());
+        if (!radar.clearDeparture(p,end,false)) throw new Refused(radar.rejection);
+        requireGuideCurrent(m,map,revision);
+        Segment segment = ParkingRouteStore.straightSegment(p,end,"纵向纠偏",dx>0?"forward":"reverse");
+        Zone part = new Zone();
+        part.mapName=map; part.revision=revision; part.entry=p; part.exit=end;
+        part.segments=new Segment[]{segment};
+        synchronized (missionLock) {
+            checkCornerSafety(m);
+            m.passage=part;
+            m.passageRunning=true;
+            m.latticeLeg=true;
+            m.fixedLegStatus=String.format("精确停车，纵向纠偏 %+.3f m",dx);
+        }
         try {
-            sleep(m, settleMs);
-            double[] p = freshMapPose(m, true);
-            double yawErr = wrap(m.gth - p[2]);
-            if (Math.abs(yawErr) > Math.toRadians(yawTolDeg)) {
-                try {
-                    status(m, "align", "终点朝向差 " + fmt(Math.toDegrees(yawErr)) + "°，原地旋转对正", true);
-                    rotateTo(m, m.gth, true);
-                    sleep(m, settleMs);
-                    p = freshMapPose(m, true);
-                } catch (LocalizationRefused e) {
-                    throw e;
-                } catch (Refused e) {
-                    status(m, "align", "不做朝向对正: " + e.getMessage(), true);
-                }
+            double[] now = bridge.getEstimatedMapPose();
+            if (!NavigationGeometry.finitePose(now) || centerDistance(now,p)>.01 ||
+                    Math.abs(wrap(now[2]-p[2]))>Math.toRadians(.5)) throw new Refused("纠偏前定位变化");
+            checkDemoSafety(m);
+            followParkingSegment(m,segment,rear,dx>0?1:-1);
+            return cornerStandstill(m);
+        } catch (Exception failure) {
+            if (!isStale(m) && m.parkingControl) failDemo(m,"精确停车纠偏中止："+failure.getMessage());
+            throw failure;
+        } finally {
+            synchronized (missionLock) {
+                if (!isStale(m) && m.parkingControl) hw.setParkingPathDirection(null);
+                m.parkingControl=false;
+                m.passageRunning=false;
+                m.latticeLeg=false;
+                m.passage=null;
+                m.fixedLegStatus=null;
             }
-            // 平移方向是按当前车身横向走的，朝向还差得多时横移会斜着走，宁可不移
-            if (Math.abs(wrap(m.gth - p[2])) > Math.toRadians(5)) {
-                status(m, "done", "到达，但朝向偏差 " + fmt(Math.toDegrees(wrap(m.gth - p[2])))
-                        + "° > 5°，跳过横向对位", m.side == 0);
-                return;
+        }
+    }
+
+    private double[] alignStoppedHeading(Mission m,double[] target,double[] p) throws Exception {
+        double angle=wrap(target[2]-p[2]);
+        if (Math.abs(angle)<=Math.toRadians(yawTolDeg)) return p;
+        status(m,"align",String.format("停稳后原地摆正 %+.2f°，",Math.toDegrees(angle))+alignmentError(target,p),true);
+        if (!rotationAvailable(m,angle)) throw new Refused("未执行原地摆正："+m.rotationVeto);
+        rotateTo(m,target[2],true);
+        return cornerStandstill(m);
+    }
+
+    private void runArrive(Mission m) {
+        double[] target = {m.gx,m.gy,m.gth};
+        double[] p = null;
+        try {
+            if (!enabled || (!goalAlign && m.side==0) || m.preciseMap==null ||
+                    !m.preciseMap.equals(mapController.navigationMapName())) throw new Refused("对位配置未启用或地图已变化");
+            sleep(m,settleMs);
+            p = cornerStandstill(m);
+            p=alignStoppedHeading(m,target,p);
+            if (Math.abs(wrap(m.gth-p[2])) > Math.toRadians(Math.min(5,yawTolDeg)))
+                throw new Refused("未能对正车头");
+            double lateral=parkingOffset(p,target,true);
+            if (Math.abs(lateral)>lateralTolM) {
+                status(m,"align","横向纠偏，"+alignmentError(target,p),true);
+                lateralMove(m,lateral,p);
+                p=cornerStandstill(m);
             }
-            double dx = m.gx - p[0], dy = m.gy - p[1];
-            double ex =  Math.cos(m.gth) * dx + Math.sin(m.gth) * dy;
-            double ey = -Math.sin(m.gth) * dx + Math.cos(m.gth) * dy;
-            if (Math.abs(ey) > lateralTolM) {
-                status(m, "align", String.format("横向偏差 %.2fm(纵向 %.2fm 不处理)，平移对位", ey, ex), true);
-                lateralMove(m, ey);
-            }
-            status(m, "done", "到达并完成对位", true);
+            if (Math.abs(parkingOffset(target,p,true))>lateralTolM)
+                throw new Refused("横向纠偏后仍未达到容差");
+            if (Math.abs(parkingOffset(target,p,false))>PRECISE_LONG_M)
+                p=longitudinalCorrection(m,target);
+            // 平移或纵向纠偏可能再次改变航向。最多补一次，重新验收三项。
+            p=alignStoppedHeading(m,target,p);
+            if (!m.preciseMap.equals(mapController.navigationMapName()) || !alignedCenter(target,p,lateralTolM,yawTolDeg))
+                throw new Refused("最终复测未通过");
+            status(m,"done","精确停车完成，"+alignmentError(target,p),true);
         } catch (LocalizationRefused e) {
-            status(m, "failed", e.getMessage(), false, e.data);
-        } catch (Refused e) {
-            status(m, "done", "到达，对位未执行: " + e.getMessage(), m.side == 0);
-        } catch (Aborted e) {
-            // 被新目标/取消打断，什么都不用报
+            status(m,"failed",e.getMessage(),false,e.data);
+        } catch (Aborted cancelled) {
+            // 取消或新任务接管。
         } catch (Exception e) {
-            status(m, "failed", "终点对位出错: " + e.getMessage(), false);
+            if (!isStale(m)) status(m,"failed","精确停车未完成："+e.getMessage()+
+                    (p==null?"":"。最近停稳测量："+alignmentError(target,p)),false);
         }
     }
 
@@ -3292,23 +3764,40 @@ public class ManeuverService {
         rotate(m, p, wrap(targetYaw - p[2]), false);
     }
 
-    private Map<String,Object> rotationCheck(Mission m,double remaining) {
-        return m.latticeLeg ? rotationSafety.checkTurn(remaining,mapController.getGlobalFootprintPadding()) : rotationSafety.check();
+    // 只有明确请求整圈的演示使用扫转圆。其余动作按有符号剩余角度检查，保留全车外扩。
+    private Map<String,Object> rotationCheck(boolean fullTurn,double remaining) {
+        return fullTurn ? rotationSafety.check()
+                : rotationSafety.checkTurn(remaining,mapController.getGlobalFootprintPadding());
+    }
+
+    private void traceRotation(Mission m,double angle,boolean fullTurn,String stage,Map<String,Object> result) {
+        if (localizationTrace == null) return;
+        Map<String,Object> event = new java.util.LinkedHashMap<>(result);
+        event.put("missionId",m.id);
+        event.put("stage",stage);
+        event.put("fullTurn",fullTurn);
+        event.put("remainingDeg",Math.toDegrees(angle));
+        localizationTrace.event("navigation-rotation",event);
+    }
+
+    private boolean clearTurnOnMap(double[] pose,double radians) {
+        return NavigationGeometry.finitePose(pose) && LatticeSweep.blocked(pose,radians,
+                latticeTurnMargin(mapController.getGlobalFootprintPadding()),mapController::knownFreeSweep)==null;
     }
 
     private void rotate(Mission m, double[] p, double err0, boolean fullTurn) throws Exception {
         double[] o0 = bridge.getOdomPose(1500);
-        if (o0 == null) throw new Refused("/Odometry 没有新数据");
+        if (!NavigationGeometry.finitePose(o0)) throw new Refused("/Odometry 没有有效新数据");
         double tol = Math.toRadians(m.latticeLeg?Math.min(1.0,yawTolDeg):yawTolDeg);
         if (Math.abs(err0) <= tol) return;
         if (!hw.isPlcWritable()) throw new Refused("PLC 未启用/未连接，机动不执行");
 
-        Map<String, Object> rc = rotationCheck(m,err0);
+        Map<String, Object> rc = rotationCheck(fullTurn,err0);
+        traceRotation(m,err0,fullTurn,"beforeDrive",rc);
         if ((m.parkingControl || m.cornerActive) && Boolean.TRUE.equals(rc.get("obstructed"))) throw new FixedObstacle();
         if (!Boolean.TRUE.equals(rc.get("canRotate"))) throw new Refused("旋转判定: " + rc.get("message"));
-        if (m.latticeLeg) {
-            if (LatticeSweep.blocked(p,err0,latticeTurnMargin(mapController.getGlobalFootprintPadding()),
-                    mapController::knownFreeSweep)!=null) throw new Refused("当前位姿至目标角的旋转扫掠区不空");
+        if (!fullTurn) {
+            if (!clearTurnOnMap(p,err0)) throw new Refused("当前位姿至目标角的旋转扫掠区不空");
         } else {
             double[] c = bodyToMap(p, -rotationSafety.getCenterOffsetM(), rotationSafety.getCenterLeftM());
             String why = mapController.staticMapBlockedCircle(c[0], c[1], rotationSafety.getRequiredRadiusM());
@@ -3318,54 +3807,50 @@ public class ManeuverService {
         log.info("[任务#{}] 原地旋转 {}°", m.id, fmt(Math.toDegrees(err0)));
         long t0 = System.currentTimeMillis();
         final double[] remaining={err0};
-        Runnable rotationGuard = (m.cornerActive || m.demo != null || m.parkingRoute != null) ? () -> {
-            checkAlive(m, t0, demoRotationTimeoutMs);
-            if (m.cornerActive) checkCornerSafety(m); else checkDemoSafety(m);
+        Runnable rotationGuard = () -> {
+            checkAlive(m, t0, fullTurn ? demoRotationTimeoutMs : timeoutMs);
+            if (m.cornerActive || (m.demo==null && m.parkingRoute==null)) checkCornerSafety(m);
+            else checkDemoSafety(m);
             if ((m.parkingControl || m.cornerActive) && fixedBlocked()) throw new FixedObstacle();
-            Map<String, Object> live = rotationCheck(m,remaining[0]);
+            Map<String, Object> live = rotationCheck(fullTurn,remaining[0]);
+            if (!Boolean.TRUE.equals(live.get("canRotate")))
+                traceRotation(m,remaining[0],fullTurn,"inMotion",live);
             if ((m.parkingControl || m.cornerActive) && Boolean.TRUE.equals(live.get("obstructed"))) throw new FixedObstacle();
             if (!Boolean.TRUE.equals(live.get("canRotate"))) {
                 throw new IllegalStateException("旋转中净空检查失败：" + live.get("message"));
             }
-        } : null;
-        boolean restored;
+        };
         hw.beginManeuver();
         try {
             double turned = 0, prev = o0[2];
-            int lastDir = 0, reversals = 0;
             while (true) {
                 checkAlive(m, t0, fullTurn ? demoRotationTimeoutMs : timeoutMs);
                 hw.maneuverKeepalive();
                 // 1s：/Odometry 走 rosbridge、和大点云挤同一条 WebSocket，偶尔晚到几百毫秒是正常的
                 double[] o = bridge.getOdomPose(1000);
-                if (o == null) throw new IllegalStateException("/Odometry 超过 1s 没更新，无法闭环");
+                if (!NavigationGeometry.finitePose(o)) throw new IllegalStateException("/Odometry 超过 1s 未更新或无效，无法闭环");
                 double delta = wrap(o[2] - prev);
-                if ((fullTurn || m.parkingRoute != null || m.cornerActive) && Math.abs(delta) > Math.toRadians(30)) throw new Refused("旋转里程计角度跳变");
+                if (!Double.isFinite(delta) || Math.abs(delta) > Math.toRadians(30))
+                    throw new IllegalStateException("旋转里程计角度跳变");
                 turned += delta;
                 prev = o[2];
                 double rem = err0 - turned;
                 remaining[0]=rem;
                 if (Math.abs(rem) <= tol) break;
-                if (fullTurn && rem < 0) throw new Refused("旋转超出允许角度");
+                // 已超出检查过的有符号区间，不能直接反向打回。
+                if (Math.signum(rem)!=Math.signum(err0))
+                    throw new IllegalStateException("旋转超出允许角度，已停止");
                 // 第一段就往反方向转了 3° 以上 = 左右旋点位映射和预期相反，立刻停
-                if (reversals == 0 && Math.abs(turned) > Math.toRadians(3) && Math.signum(turned) != Math.signum(err0)) {
+                if (Math.abs(turned) > Math.toRadians(3) && Math.signum(turned) != Math.signum(err0)) {
                     throw new IllegalStateException("旋转方向与指令相反(V1001.5/V1001.6 映射需现场核对)");
                 }
-                if ((m.parkingRoute != null || m.cornerActive) && Math.signum(rem) != Math.signum(err0)) throw new Refused("旋转过冲，已停止");
                 int dir = rem > 0 ? +1 : -1;               // +1 = 左旋 = 偏航增大
-                if (lastDir != 0 && dir != lastDir && ++reversals > 2) {
-                    log.warn("[任务#{}] 旋转来回过冲 {} 次，停在剩余 {}°", m.id, reversals, fmt(Math.toDegrees(rem)));
-                    break;
-                }
-                lastDir = dir;
                 int rpm = Math.abs(rem) < Math.toRadians(rotateSlowDeg) ? rotateSlowRpm : rotateRpm;
-                if (rotationGuard == null) hw.maneuverDrive(RobotHardwareService.ManeuverKind.ROTATE, dir, rpm);
-                else hw.maneuverDrive(RobotHardwareService.ManeuverKind.ROTATE, dir, rpm, rotationGuard);
+                hw.maneuverDrive(RobotHardwareService.ManeuverKind.ROTATE, dir, rpm, rotationGuard);
                 Thread.sleep(50);
             }
         } finally {
-            restored = hw.stopAndRestoreManeuver();
-            if (rotationGuard != null && !restored) throw new Refused("旋转结束后直行模式未恢复");
+            if (!hw.stopAndRestoreManeuver()) throw new IllegalStateException("旋转结束后直行模式未恢复");
         }
     }
 
@@ -3482,7 +3967,8 @@ public class ManeuverService {
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(localizationCheckTimeoutMs);
         long lastKick = 0;
         int stable = 0, paired=0, kicks=0;
-        boolean pending=false,extended=false;
+        boolean pending=false,extended=false,rebound=false;
+        int acknowledged=0;
         ROS2BridgeService.AmclSample previous = bridge.getAmclSample();
         ROS2BridgeService.AmclSample settleOrigin=previous;
         while (System.nanoTime() < deadline) {
@@ -3526,7 +4012,14 @@ public class ManeuverService {
                 extended=true;
             }
             if (System.currentTimeMillis() - lastKick >= 400) {
-                bridge.callService("/request_nomotion_update", "std_srvs/srv/Empty", new JsonObject(), 1000);
+                if (!rebound && paired==0 && !pending && kicks>=3 && localizationCheckTimeoutMs>=4000
+                        && System.currentTimeMillis()-started>=localizationCheckTimeoutMs/2
+                        && bridge.getOdomPose(500)!=null && bridge.getAmclSample().receivedAtMs<started) {
+                    bridge.refreshAmclSubscription();
+                    rebound=true;
+                }
+                if (bridge.callService("/request_nomotion_update", "std_srvs/srv/Empty", new JsonObject(), 1000)!=null)
+                    acknowledged++;
                 kicks++;
                 lastKick = System.currentTimeMillis();
             }
@@ -3540,10 +4033,13 @@ public class ManeuverService {
         data.put("stableUpdates",stable);
         data.put("waitingForOdom",pending);
         data.put("nomotionRequests",kicks);
+        data.put("nomotionResponses",acknowledged);
+        data.put("amclResubscribed",rebound);
         if(localizationTrace!=null) localizationTrace.event("localization-timeout",data);
         throw new LocalizationRefused("定位检查超时："+(pending?"新 AMCL 位姿缺少对应时刻里程计":
                 paired==0?"未收到新的 AMCL 位姿":"连续稳定更新不足")+"，已配对 "+paired+" 帧，连续稳定 "+
-                stable+"/"+Math.max(2,localizationStableUpdates)+"，已请求静止更新 "+kicks+" 次",data);
+                stable+"/"+Math.max(2,localizationStableUpdates)+"，已请求静止更新 "+kicks+" 次，服务响应 "+acknowledged+" 次"
+                +(rebound?"，已重订阅 AMCL":""),data);
     }
 
     private boolean correctionTooLarge(double[] correction) {
@@ -3606,6 +4102,10 @@ public class ManeuverService {
             }
             if (leg != null && m.waitingSinceNs != 0 && !leg.stopping && leg.received) {
                 m.request = new DriveRequest(linear, angular, leg);
+            } else if (leg!=null && !leg.stopping && !leg.received && m.waitingSinceNs!=0
+                    && m.demo==null && m.parkingRoute==null && m.firstPlanResends==0
+                    && Double.isFinite(linear) && Double.isFinite(angular)) {
+                leg.pathWait.velocity(System.nanoTime());
             }
             return true;
         }
@@ -3711,8 +4211,14 @@ public class ManeuverService {
     }
 
     private void pauseForReplan(Mission m, TrackingLeg leg, String reason, boolean lidarBlocked) {
+        pauseForReplan(m,leg,reason,lidarBlocked,false);
+    }
+
+    private void pauseForReplan(Mission m, TrackingLeg leg, String reason, boolean lidarBlocked, boolean firstPlanTimeout) {
         synchronized (m) {
-            if (isStale(m) || m.tracking != leg || leg.stopping || m.waitingSinceNs == 0) return;
+            if (isStale(m) || m.tracking != leg || leg.stopping || m.waitingSinceNs == 0
+                    || (firstPlanTimeout && leg.received)) return;
+            leg.firstPlanTimeout = firstPlanTimeout;
             leg.stopping = true;
             m.request = null;
             hw.sendVelocity(0, 0, true);
@@ -3724,6 +4230,8 @@ public class ManeuverService {
     private void checkCornerSafety(Mission m) {
         if (isStale(m)) throw new Aborted("任务已中止");
         if (m.passageRunning || m.parkingRoute != null) checkDemoSafety(m);
+        if (m.preciseMap != null && !m.preciseMap.equals(mapController.navigationMapName()))
+            throw new IllegalStateException("对位地图已切换");
         if (m.plannedCorner!=null && !m.cornerMap.equals(mapController.navigationMapName()))
             throw new IllegalStateException("窄弯地图已切换");
         long age = guard.getAgeMs();
@@ -3738,6 +4246,63 @@ public class ManeuverService {
         }
     }
 
+    // 只等待新点云，不能累加旧帧或降低覆盖率。控制器下发前 rotate 仍独立复核。
+    private boolean rotationAvailable(Mission m,double angle) throws InterruptedException {
+        m.rotationVeto="等待期间避障触发";
+        Map<String,Object> result = rotationCheck(false,angle);
+        if (Boolean.TRUE.equals(result.get("coverageInsufficient"))) {
+            status(m,"checking","扫转点云覆盖不足，保持停车并等待新点云",true);
+            long deadline = System.nanoTime() + 2_000_000_000L;
+            do {
+                sleep(m, 100);
+                if (fixedBlocked()) return false;
+                checkCornerSafety(m);
+                result = rotationCheck(false,angle);
+            } while (Boolean.TRUE.equals(result.get("coverageInsufficient")) && System.nanoTime() < deadline);
+        }
+        traceRotation(m,angle,false,"preview",result);
+        if (Boolean.TRUE.equals(result.get("canRotate"))) return true;
+        m.rotationVeto=java.util.Objects.toString(result.get("message"),"扫转点云或净空不足");
+        status(m,"checking","未允许原地旋转，保持停车：" + m.rotationVeto,true);
+        return false;
+    }
+
+    private void refreshStoppedPlan(Mission m, TrackingLeg leg) throws Exception {
+        if (leg!=null) status(m,"checking","原任务已停止，正在刷新定位和雷达帧，复核原目标",true);
+        long requested = System.currentTimeMillis();
+        freshMapPose(m,true);
+        long deadline = System.nanoTime() + 1_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            RobotHardwareService.PlcStatus sample = hw.readStatus();
+            if (sample.isWalking() || sample.getFeedbackSpeed()!=0 || sample.getFeedbackMotorRpm()!=0
+                    || sample.isExternalStop() || sample.isFault() || sample.isFaultBumper() || sample.isFaultEmergencyStop()
+                    || hw.isEmergencyStopActive() || hw.isPlcFaultActive())
+                throw new Refused("刷新定位期间底盘未保持停稳或保护已触发");
+            if (guard.getLastUpdateMs() > requested && sample.getSampledAtMs() > requested) break;
+            sleep(m,50);
+        }
+        if (isStale(m) || m.tracking != leg || (leg==null ? m.waitingSinceNs!=0 : !leg.cancelled)) throw new Aborted("任务已变化");
+        if (guard.getLastUpdateMs() <= requested || fixedBlocked()) throw new Refused("未收到新的净空雷达帧");
+        checkCornerSafety(m);
+        RobotHardwareService.PlcStatus fb = hw.readStatus();
+        if (fb.getSampledAtMs() <= requested || fb.isWalking() || fb.getFeedbackSpeed()!=0 ||
+                fb.getFeedbackMotorRpm()!=0 || fb.isFault() || fb.isFaultEmergencyStop()
+                || hw.getLastRpm()!=0 || hw.getCurrentMode()!=RobotHardwareService.DriveMode.STOP)
+            throw new Refused("刷新定位后未确认底盘停稳");
+        if (localizationTrace != null) {
+            Map<String,Object> event = new java.util.LinkedHashMap<>();
+            event.put("missionId",m.id);
+            event.put("preflight",leg==null);
+            event.put("requestedMs",requested);
+            event.put("pairedAmclMs",m.poseSample.receivedAtMs);
+            event.put("radarMs",guard.getLastUpdateMs());
+            event.put("plcMs",fb.getSampledAtMs());
+            event.put("clearanceM",guard.getClearanceM());
+            event.put("stopDistanceM",hw.getObstacleStopDistance());
+            localizationTrace.event("navigation-refresh",event);
+        }
+    }
+
     private boolean tryCorner(Mission m, TrackingLeg leg) throws Exception {
         if (!enabled || !corridorShift || m.cornerTried || m.forwardStart || m.parkingControl || m.demo != null
                 || !leg.cornerCandidate || leg.validatedPath == null || !leg.cancelled) return false;
@@ -3746,8 +4311,11 @@ public class ManeuverService {
         double[] p = freshMapPose(m, true);
         if (fixedBlocked()) return false;
         checkCornerSafety(m);
-        if (hw.readStatus().isWalking() || hw.readStatus().getFeedbackSpeed() != 0
-                || hw.readStatus().getFeedbackMotorRpm() != 0) throw new IllegalStateException("窄弯机动前未停稳");
+        RobotHardwareService.PlcStatus beforeCorner = hw.readStatus();
+        if (beforeCorner.isWalking() || beforeCorner.getFeedbackSpeed() != 0 || beforeCorner.getFeedbackMotorRpm() != 0)
+            throw new IllegalStateException("窄弯机动前未停稳，行走位=" + beforeCorner.isWalking()
+                    + "，反馈速度=" + beforeCorner.getFeedbackSpeed() + "，反馈转速=" + beforeCorner.getFeedbackMotorRpm()
+                    + "，采样时间=" + beforeCorner.getSampledAtMs());
         double[] center = bodyToMap(p, CHASSIS_X, CHASSIS_Y);
         double angle = leg.validatedPath.turnCorrection(center[0], center[1], p[2]);
         if (!Double.isFinite(angle)) return false;
@@ -3764,7 +4332,18 @@ public class ManeuverService {
                 action.mode=shift>0?"left":"right"; action.value=Math.abs(shift);
                 fixedManeuver(m,p,action.at(p,1),false,0);
             } else if (Math.abs(angle) >= Math.toRadians(15) && Math.abs(angle) <= Math.toRadians(60)) {
-                status(m, "pre-rotate", String.format("检查扫转圆，尝试沿本段路径旋转 %.1f°", Math.toDegrees(angle)), true);
+                if (!clearTurnOnMap(p,angle)) {
+                    status(m,"checking","窄弯旋转扫掠区有障碍或未知格，保持停车复核原目标路线",true);
+                    return false;
+                }
+                if (!rotationAvailable(m,angle)) {
+                    leg.turnDenied=true;
+                    return false;
+                }
+                RobotHardwareService.PlcStatus fb = hw.readStatus();
+                if (fb.isWalking() || fb.getFeedbackSpeed()!=0 || fb.getFeedbackMotorRpm()!=0)
+                    throw new Refused("等待扫转点云期间未保持停稳");
+                status(m, "pre-rotate", String.format("检查车身扫掠区，尝试沿本段路径旋转 %.1f°", Math.toDegrees(angle)), true);
                 ParkingBay.Step action=new ParkingBay.Step();
                 action.mode=angle>0?"turnLeft":"turnRight"; action.value=Math.abs(Math.toDegrees(angle));
                 fixedManeuver(m,p,action.at(p,1),true,angle);
@@ -3776,7 +4355,7 @@ public class ManeuverService {
     }
 
     // A transient obstacle alone never authorizes a retreat. Only try the mapped
-    // front-cap case once, after Nav2 cancellation and verified standstill.
+    // front cap or front stop band once, after Nav2 cancellation and verified standstill.
     private boolean tryStoppedWallRelease(Mission m,TrackingLeg leg) {
         double[] pose=bridge.getEstimatedMapPose();
         if(!NavigationGeometry.finitePose(pose)) return false;
@@ -3784,15 +4363,26 @@ public class ManeuverService {
         if(map==null || map.isEmpty()) return false;
         double pad=mapController.getGlobalFootprintPadding();
         double[][] outer=ParkingBay.sweptFootprint(pose,0,pad);
-        if(mapController.knownFreeSweep(outer)) return false;
+        boolean free=mapController.knownFreeSweep(outer);
         try {
             String revision=NarrowPassages.revision(mapController.passageDirectory(),map);
             bridge.reservePreview();
             try {
                 LatticeCollisionSnapshot grid=freshGrid("行驶中贴墙停车复核");
-                if(grid.clear(outer)) return false;
+                if(grid.clear(outer)!=free) return false;
                 checkLatticeGrid();
-                planWallRelease(m,map,revision,pose,pad,hw.getObstacleStopDistance(),grid);
+                if(free) {
+                    double stop=hw.getObstacleStopDistance();
+                    if(!edgeBlocked(pose,pad,stop,guard.corridorMargin(),grid,mapController::knownRetreatArea,mapController::knownFreeSweep))
+                        return false;
+                    if(!rearCoverageVerified) throw new java.io.IOException("未确认车尾感知覆盖，禁止前缘直退");
+                    double[] goal={m.gx+m.side*Math.sin(m.gth),m.gy-m.side*Math.cos(m.gth),m.gth};
+                    Zone part=edgeRetreat(m,map,revision,pose,goal,stop);
+                    m.wallRecoveryUsed=true;
+                    m.gridReady=false;
+                    m.lattice=java.util.Collections.singletonList(part);
+                    status(m,"checking","前缘固定障碍，复核后直退 0.40 m 并重新规划",true);
+                } else planWallRelease(m,map,revision,pose,pad,hw.getObstacleStopDistance(),grid);
             } finally { bridge.releasePreview(); }
         } catch(java.io.IOException | IllegalArgumentException veto) {
             status(m,"checking","直退条件不满足，保持停车："+veto.getMessage(),true);
@@ -3812,7 +4402,7 @@ public class ManeuverService {
         if (isStale(m) || m.tracking != leg) return;
         try {
             int consecutive = leg.madeProgress ? 0 : leg.retry;
-            if (consecutive >= wallReplanAttempts && !lidarBlocked && leg.diversion==null) {
+            if (!leg.firstPlanTimeout && consecutive >= wallReplanAttempts && !lidarBlocked && leg.diversion==null) {
                 finishStopped(m, leg, reason + "，已达到重规划上限");
                 return;
             }
@@ -3910,9 +4500,18 @@ public class ManeuverService {
                     }
                     return;
                 }
+                refreshStoppedPlan(m,leg);
+                // Nav2 碰撞终止可能没有最后一条正向速度。只有地图与点云确认前缘且后侧覆盖已验证才走直退分支。
+                if (leg.turnDenied && !leg.forwardWall && !lidarBlocked && m.parkingRoute==null &&
+                        !m.parkingControl && m.plannedCorner==null && canPreviewRetreat(m)) {
+                    if (!rearCoverageVerified)
+                        status(m,"checking","未确认后方覆盖，禁止前缘直退，改为复核原目标路线",true);
+                    else if (tryStoppedWallRelease(m,leg)) return;
+                }
                 if(leg.forwardWall && !lidarBlocked && leg.cancelled && !m.parkingControl && m.plannedCorner==null
                         && m.parkingRoute==null && canPreviewRetreat(m)) {
                     checkCornerSafety(m);
+                    status(m,"checking","前方路线受阻，试算后退净空及后续完整路线",true);
                     double[] goal={m.gx+m.side*Math.sin(m.gth),m.gy-m.side*Math.cos(m.gth),m.gth};
                     try {
                         bridge.reservePreview();
@@ -3934,10 +4533,14 @@ public class ManeuverService {
                         return;
                     }
                 }
-                sendGoal(m, lidarBlocked ? consecutive : consecutive + 1);
+                if (leg.firstPlanTimeout) {
+                    m.firstPlanResends++;
+                    status(m,"checking","已停稳，重新请求首条路径（"+m.firstPlanResends+"/"+wallReplanAttempts+"）",true);
+                }
+                sendGoal(m, lidarBlocked || leg.firstPlanTimeout ? consecutive : consecutive + 1);
             }
         } catch (Refused refused) {
-            finishStopped(m, leg, "窄弯机动未通过：" + refused.getMessage());
+            finishStopped(m, leg, "自动恢复复核未通过：" + refused.getMessage());
         } catch (Aborted ignored) {
             // Manual cancellation or replacement owns the stop.
         } catch (Exception e) {
@@ -3999,8 +4602,15 @@ public class ManeuverService {
             NavigationGeometry.TrackingPath path = bridge.getTrackingPath();
             if (path == null || path.receivedNs < leg.startedNs) {
                 if (leg.waitingCenter == null) leg.waitingCenter = center;
+                if (!leg.waitingNotice && System.nanoTime() - leg.startedNs >= 2_000_000_000L) {
+                    leg.waitingNotice = true;
+                    reportDriveWait(m, leg, "等待本段有效路径，已保持停车，超时后将复核任务");
+                }
                 if (leg.received || Math.hypot(center[0] - leg.waitingCenter[0], center[1] - leg.waitingCenter[1]) > 0.10) {
                     stopDriving(m, leg, "未收到本段有效规划，无法确认行驶路线", null);
+                } else if (m.demo==null && m.parkingRoute==null && m.firstPlanResends==0
+                        && leg.pathWait.missing(System.nanoTime())) {
+                    pauseForReplan(m,leg,"持续收到速度指令但没有本段路径，提前复核",false,true);
                 }
                 return;
             }
@@ -4009,7 +4619,22 @@ public class ManeuverService {
                 stopDriving(m, leg, "当前规划终点与本段目标不一致", null);
                 return;
             }
-            leg.received = true;
+            if (!leg.received) {
+                synchronized (m) {
+                    if (isStale(m) || m.tracking!=leg || leg.stopping || m.waitingSinceNs==0) return;
+                    leg.received = true;
+                }
+                if (localizationTrace != null) {
+                    Map<String,Object> event = new java.util.LinkedHashMap<>();
+                    event.put("missionId",m.id);
+                    event.put("firstPlanMs",(System.nanoTime()-leg.startedNs)/1_000_000L);
+                    event.put("firstPlanResends",m.firstPlanResends);
+                    event.put("motionRetries",leg.retry);
+                    event.put("endpointErrorM",path.endpointDistance(leg.goal[0],leg.goal[1]));
+                    localizationTrace.event("navigation-first-plan",event);
+                }
+                if (leg.waitingNotice) reportDriveWait(m, leg, "已收到本段路径，正在复核行驶条件");
+            }
             double deviation = path.distance(center[0], center[1]);
             if (!Double.isFinite(deviation)) stopDriving(m, leg, "无法计算路径偏差", null);
             else if (deviation > maxPathDeviationM) {
@@ -4033,6 +4658,18 @@ public class ManeuverService {
                         pauseForReplan(m, leg, canReplan(m, leg)
                                 ? String.format("扣除 %.1f 秒实测打舵后仍未移动 0.10 m，重新规划", leg.steeringPausedNs / 1e9)
                                 : "多次重规划后仍未前进");
+                    } else if (System.nanoTime() >= leg.nextNoticeNs) {
+                        long now = System.nanoTime();
+                        if (now - leg.progressNs >= 2_000_000_000L && leg.lastSteeringChange != null
+                                && now - leg.lastSteeringChange.receivedNs <= 1_500_000_000L && steering != null) {
+                            leg.steeringNotice = true;
+                            leg.nextNoticeNs = now + 2_000_000_000L;
+                            reportDriveWait(m, leg, String.format("舵轮调整中，实测 %.1f°，%.0f 秒内位移不足 0.10 m",
+                                    steering.angleDeg, (now - leg.progressNs) / 1e9));
+                        } else if (leg.steeringNotice) {
+                            leg.steeringNotice = false;
+                            reportDriveWait(m, leg, "路径跟踪中，正在监测底盘位移和障碍");
+                        }
                     }
                 }
             }
@@ -4040,6 +4677,15 @@ public class ManeuverService {
             log.error("[行驶保护] 任务 #{} 实时检查失败", m.id, ex);
             stopDriving(m, leg, "无法完成实时地图和轨迹检查", null);
         }
+    }
+
+    private void reportDriveWait(Mission m, TrackingLeg leg, String message) {
+        timer.execute(() -> {
+            synchronized (missionLock) {
+                if (m.tracking == leg && !leg.stopping && m.waitingSinceNs != 0 && !isStale(m))
+                    status(m, "navigating", message, true);
+            }
+        });
     }
 
     private void stopDriving(Mission m, TrackingLeg leg, String reason, double[] hitPose) {
@@ -4308,7 +4954,9 @@ public class ManeuverService {
         List<double[]> paddingHits = new java.util.ArrayList<>();
         for (double[] h : hits) if (!NavigationGeometry.cellIntersects(bodyPoly, h[0], h[1], resolution)) paddingHits.add(h);
         Map<String, Integer> sides = new java.util.LinkedHashMap<>();
-        String[] edges = {"车头","左侧","车尾","右侧"};
+        String[] edges = bodyPoly.length==8
+                ? new String[]{"车头","左侧","车尾","左侧","车尾","右侧","车尾","右侧"}
+                : new String[]{"车头","左侧","车尾","右侧"};
         for (String side : edges) sides.put(side, 0);
         for (double[] h : bodyHits.isEmpty() ? paddingHits : bodyHits) {
             int nearest = 0;
@@ -4371,6 +5019,20 @@ public class ManeuverService {
                 if ("sweep".equals(d.get("kind"))) {
                     for (String key:new String[]{"sweepSegment","sweepAction","x","y","theta","footprint","bodyFootprint","hits","resolution","capped"})
                         event.put(key,d.get(key));
+                }
+                TrackingLeg current = m.tracking;
+                event.put("firstPlanResends",m.firstPlanResends);
+                event.put("retryLimit",wallReplanAttempts);
+                if (current != null) {
+                    event.put("motionRetries",current.retry);
+                    event.put("firstPlanTimeout",current.firstPlanTimeout);
+                    event.put("pathReceived",current.received);
+                    event.put("cancelConfirmed",current.cancelled);
+                    event.put("madeProgress",current.madeProgress);
+                    event.put("turnDenied",current.turnDenied);
+                    event.put("legElapsedMs",(System.nanoTime()-current.startedNs)/1_000_000L);
+                    event.put("rearCoverageVerified",rearCoverageVerified);
+                    event.put("forwardWall",current.forwardWall);
                 }
                 localizationTrace.event("navigation-mission", event);
             }

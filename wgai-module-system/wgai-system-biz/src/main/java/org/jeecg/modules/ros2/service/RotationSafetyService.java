@@ -15,7 +15,8 @@ import java.util.Map;
  * ─── 为什么需要它 ─────────────────────────────────────────────────────────
  * 扒粮机支持原地旋转(VW1002=1, V1001.5=左转 / V1001.6=右转)，但车体是
  * 5.5m × 2.1m 的大家伙，原地转一圈扫出来的是一个**圆**，这个圆比车身本身大得多。
- * 转之前必须确认这个圆内没有障碍物，否则就是直接撞上去。
+ * 整圈演示用扫转圆。确定方向与角度后，检查车身在剩余转角内扫过的区域，
+ * 同时检查整周数据质量与四个角点经过方向的点云覆盖。
  *
  * ─── 扫转半径怎么算 ───────────────────────────────────────────────────────
  * footprint 以雷达安装点(= body 系原点, fast_lio 惯例)为原点:
@@ -223,6 +224,22 @@ public class RotationSafetyService {
         lastCloudMs = now;
     }
 
+    // The global ratio alone could hide a contiguous blind sector at a moving corner.
+    // Include its safety margin in the angular span, with wraparound at 0 degrees.
+    private double cornerCoverage(double x,double y,double radians,double margin,long now) {
+        double start=lastPoseTheta+Math.atan2(y,x);
+        double spread=Math.asin(Math.min(1,margin/Math.hypot(x,y)));
+        int first=(int)Math.floor(Math.toDegrees(start+Math.min(0,radians)-spread));
+        int last=(int)Math.floor(Math.toDegrees(start+Math.max(0,radians)+spread));
+        int count=Math.min(BIN_COUNT,last-first+1);
+        int fresh=0;
+        for (int k=0;k<count;k++) {
+            long stamp=worldStamp[Math.floorMod(first+k,BIN_COUNT)];
+            if (stamp>0 && now>=stamp && now-stamp<=cloudWindowMs) fresh++;
+        }
+        return count>0 ? fresh/(double)count : 0;
+    }
+
     /** Each ray uses its closest return. Expand by the half-bin uncertainty
      * and centre drift so a farther return on the same ray cannot be missed. */
     Map<String,Object> checkTurn(double radians,double pad) {
@@ -231,7 +248,8 @@ public class RotationSafetyService {
             Map<String,Object> result=check();
             if (!Boolean.TRUE.equals(result.get("canRotate")) && !Boolean.TRUE.equals(result.get("obstructed")))
                 return result;
-            double margin=LatticeSweep.inflation(Math.max(pad,safetyMarginM),radians/n)+centerDrift;
+            double configured=Math.max(pad,safetyMarginM);
+            double margin=LatticeSweep.inflation(configured,radians/n)+centerDrift;
             double radius=Math.hypot(Math.max(LatticeSweep.FRONT,LatticeSweep.BACK)+margin,LatticeSweep.HALF+margin);
             margin+=2*radius*Math.sin(Math.toRadians(.25));
             long now=System.currentTimeMillis();
@@ -242,21 +260,45 @@ public class RotationSafetyService {
                 cos[j]=Math.cos(a); sin[j]=Math.sin(a);
             }
             for(int i=0;i<BIN_COUNT;i++) {
-                if (worldStamp[i]==0 || now-worldStamp[i]>cloudWindowMs) continue;
+                if (worldStamp[i]==0 || now<worldStamp[i] || now-worldStamp[i]>cloudWindowMs) continue;
                 fresh++;
                 if (worldMin[i]>radius || hit>=0) continue;
                 double a=Math.toRadians(i+.5), x=worldMin[i]*Math.cos(a), y=worldMin[i]*Math.sin(a);
                 for(int j=0;j<n;j++) {
                     double u=x*cos[j]+y*sin[j],v=y*cos[j]-x*sin[j];
                     if (u>=-LatticeSweep.BACK-margin && u<=LatticeSweep.FRONT+margin &&
-                            Math.abs(v)<=LatticeSweep.HALF+margin) { hit=i; break; }
+                            Math.abs(v)<=LatticeSweep.HALF+margin &&
+                            (u>=-ObstacleGuardService.CHASSIS_HALF_M-margin ||
+                             Math.abs(v)<=ObstacleGuardService.TAIL_HALF_M+margin)) { hit=i; break; }
                 }
             }
-            boolean valid=anchored && fresh>0 && fresh>=BIN_COUNT*minCoverage &&
-                    now>=lastCloudMs && now-lastCloudMs<=cloudWindowMs && Double.isFinite(margin) && Double.isFinite(lastPoseTheta);
-            result.put("canRotate",valid && hit<0);
-            result.put("obstructed",valid && hit>=0);
-            result.put("message",!valid?"转角检查点云过期或覆盖不足":hit>=0?"剩余旋转扫掠区内有障碍":"剩余旋转扫掠区通过");
+            boolean current=anchored && lastCloudMs>0 && now>=lastCloudMs && now-lastCloudMs<=cloudWindowMs
+                    && Double.isFinite(margin) && Double.isFinite(lastPoseTheta);
+            double front=LatticeSweep.FRONT, rear=-LatticeSweep.BACK, half=LatticeSweep.HALF;
+            double fl=cornerCoverage(front,half,radians,configured,now);
+            double fr=cornerCoverage(front,-half,radians,configured,now);
+            // 车尾窄段和底盘后角都需要有效覆盖。每条射线从底盘中心向外仅穿出一次。
+            double tail=ObstacleGuardService.TAIL_HALF_M;
+            double rl=Math.min(cornerCoverage(rear,tail,radians,configured,now),
+                    cornerCoverage(-half,half,radians,configured,now));
+            double rr=Math.min(cornerCoverage(rear,-tail,radians,configured,now),
+                    cornerCoverage(-half,-half,radians,configured,now));
+            double worst=Math.min(Math.min(fl,fr),Math.min(rl,rr));
+            boolean covered=fresh>0 && fresh>=BIN_COUNT*minCoverage && worst>0 && worst>=minCoverage;
+            result.put("frontLeftCoverage",round2(fl));
+            result.put("frontRightCoverage",round2(fr));
+            result.put("rearLeftCoverage",round2(rl));
+            result.put("rearRightCoverage",round2(rr));
+            result.put("worldCoverage",round2(fresh/(double)BIN_COUNT));
+            result.put("coverageInsufficient",current && !covered);
+            result.put("canRotate",current && covered && hit<0);
+            result.put("obstructed",current && covered && hit>=0);
+            if (hit>=0) result.put("hitOdomBinDeg",hit);
+            String corner=worst==fl?"左前":worst==fr?"右前":worst==rl?"左后":"右后";
+            result.put("message",!current?"转角检查点云过期或位姿无效":
+                    !covered ? (fresh<BIN_COUNT*minCoverage?"转角检查点云整体覆盖不足":
+                            String.format("%s角扫掠方向点云覆盖 %.1f%%，需 ≥%.1f%%",corner,100*worst,100*minCoverage)) :
+                    hit>=0?"剩余旋转扫掠区内有障碍":"剩余旋转扫掠区通过");
             return result;
         }
     }
@@ -330,6 +372,7 @@ public class RotationSafetyService {
 
         Map<String, Object> r = new LinkedHashMap<>();
         r.put("obstructed", dataOk && cloudAge>=0 && cloudAge<=cloudWindowMs*3 && !clearance);
+        r.put("coverageInsufficient", !dataOk && cloudAge >= 0 && cloudAge <= cloudWindowMs * 3);
         r.put("canRotate",       clearance);
         r.put("sweptRadiusM",    round2(getSweptRadiusM()));
         r.put("requiredRadiusM", round2(required));

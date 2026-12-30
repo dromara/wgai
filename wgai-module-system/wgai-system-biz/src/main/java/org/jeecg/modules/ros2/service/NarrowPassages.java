@@ -29,6 +29,9 @@ public final class NarrowPassages {
 
     public static final class Zone extends Request {
         transient double releaseM;
+        transient double[] edgeGoal;
+        transient double edgeStop;
+        transient LatticeCollisionSnapshot edgeGrid;
         transient boolean wallRetreat; // assigned only to an in-memory recovery plan
         public String source, revision;
         public Segment[] segments;
@@ -276,7 +279,7 @@ public final class NarrowPassages {
         }
     }
 
-    // The union during a straight retreat is one rectangle. Only the initial
+    // Sweep both widths from the rearmost pose. Only the initial
     // front cap can recede; the sides, rear and final footprint keep full padding.
     static boolean retreatClear(double[] start,double[] back,double pad,Predicate<double[][]> free) {
         double d=-parkingOffset(start,back,false);

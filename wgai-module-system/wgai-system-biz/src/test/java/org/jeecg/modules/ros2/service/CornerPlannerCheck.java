@@ -18,7 +18,7 @@ public class CornerPlannerCheck {
         return p;
     }
     static boolean tight(double[][] poly) {
-        return poly.length>4 || hypot(poly[0][0]-poly[1][0],poly[0][1]-poly[1][1])<2.85;
+        return poly.length>8 || hypot(poly[0][0]-poly[1][0],poly[0][1]-poly[1][1])<2.85;
     }
     static double[][] shift() {
         return new double[][]{{0,0,0},{1,0,0},{2,0,0},{1.6,0,0},{2.3,.4,0},{3.3,.4,0},{4.3,.4,0}};
@@ -32,7 +32,7 @@ public class CornerPlannerCheck {
                     && sign*turn.actions[0].signed()>85,"mirrored rotation");
             check(abs(ManeuverService.parkingOffset(turn.entry,turn.exit,true))<1e-6,"rotation centre");
             check(new CornerPlanner(.15,.4,.6,.3,3.6,p->true).find(curve)==null,"ordinary free bend unchanged");
-            check(new CornerPlanner(.15,.4,.6,.3,3.6,p->p.length==4 && tight(p)).find(curve)==null,"blocked sweep");
+            check(new CornerPlanner(.15,.4,.6,.3,3.6,p->p.length==8 && tight(p)).find(curve)==null,"blocked sweep");
         }
         CornerPlanner.Plan shift=new CornerPlanner(.15,.4,.6,.3,3.6,p->true).find(shift());
         check(shift!=null && shift.actions[0].lateral() && abs(shift.actions[0].signed()-.4)<1e-6,"shift before reversal");
@@ -42,7 +42,7 @@ public class CornerPlannerCheck {
         check(planner.direct(radar(0,0,0),radar(3,3,PI/2))!=null,"direct rotation when no curvature path");
         check(planner.direct(radar(0,0,0),radar(3,3,PI))==null,"no speculative U-turn");
         CornerPlanner displaced=new CornerPlanner(.15,.4,.6,.3,3.6,poly->{
-            if (poly.length<=4) return true;
+            if (poly.length<=8) return true;
             double x=0;
             for(double[] v:poly)x+=v[0];
             return x/poly.length>3.15;

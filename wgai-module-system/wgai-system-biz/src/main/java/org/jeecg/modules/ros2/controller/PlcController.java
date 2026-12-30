@@ -73,6 +73,7 @@ public class PlcController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("plc",      hardwareService.plcInfo());
         m.put("feedback", hardwareService.readStatus());
+        m.put("serverTimeMs", System.currentTimeMillis());
         m.put("feedbackFresh", hardwareService.hasFreshFeedback());
         m.put("jogMaxRpm", hardwareService.getJogMaxRpm());
         m.put("jogBlockReason", hardwareService.jogBlockReason());

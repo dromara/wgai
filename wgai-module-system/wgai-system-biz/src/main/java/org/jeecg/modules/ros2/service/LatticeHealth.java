@@ -42,34 +42,6 @@ public final class LatticeHealth {
         return partial?"partial":"unseen";
     }
 
-    private static final String TIME_KEY=ID+".max_planning_time";
-    static double planningTime(ROS2BridgeService bridge) throws java.io.IOException {
-        JsonObject args=new JsonObject();
-        args.add("names",new Gson().toJsonTree(new String[]{TIME_KEY}));
-        JsonObject reply=bridge.callService("/planner_server/get_parameters","rcl_interfaces/srv/GetParameters",args,500);
-        try {
-            JsonObject value=reply.getAsJsonArray("values").get(0).getAsJsonObject();
-            double seconds=value.get("double_value").getAsDouble();
-            if (value.get("type").getAsInt()==3 && Double.isFinite(seconds) && seconds>0) return seconds;
-        } catch (RuntimeException e) { throw new java.io.IOException("无法读取机动规划时限",e); }
-        throw new java.io.IOException("机动规划时限无效");
-    }
-
-    static boolean setPlanningTime(ROS2BridgeService bridge,double seconds) {
-        JsonObject args=new JsonObject(),parameter=new JsonObject(),value=new JsonObject();
-        value.addProperty("type",3);
-        value.addProperty("double_value",seconds);
-        parameter.addProperty("name",TIME_KEY);
-        parameter.add("value",value);
-        JsonArray parameters=new JsonArray();
-        parameters.add(parameter);
-        args.add("parameters",parameters);
-        JsonObject r=bridge.callService("/planner_server/set_parameters_atomically",
-                "rcl_interfaces/srv/SetParametersAtomically",args,900);
-        return r!=null && r.has("result") && r.get("result").isJsonObject()
-                && r.getAsJsonObject("result").has("successful") && r.getAsJsonObject("result").get("successful").getAsBoolean();
-    }
-
     private static JsonArray params(ROS2BridgeService bridge,String... names) {
         JsonObject args=new JsonObject();
         args.add("names",new Gson().toJsonTree(names));

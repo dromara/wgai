@@ -19,6 +19,7 @@ import org.jeecg.modules.ros2.model.ParkingBay;
 import org.jeecg.modules.ros2.service.ParkingPreview;
 import org.jeecg.modules.ros2.service.ParkingBoxPlanner;
 import org.jeecg.modules.ros2.service.ManeuverService;
+import org.jeecg.modules.ros2.service.LatticeSweep;
 import org.jeecg.modules.ros2.service.ObstacleGuardService;
 import org.jeecg.modules.ros2.service.ParkingRouteStore;
 import org.jeecg.modules.ros2.service.ROS2BridgeService;
@@ -100,8 +101,10 @@ public class MapController {
      * 等不到就直接 "Failed to bring up all requested nodes"。
      * 两份自定义树通过 default_nav_to_pose_bt_xml / default_nav_through_poses_bt_xml 加载。
      */
-    private static final String BT_XML_DIR = "/home/ros/behavior_trees/";
+    private static final String BT_SUBDIRECTORY = "behavior_trees";
+    private static final String BT_XML_DIR = "/home/ros/" + BT_SUBDIRECTORY + "/";
     private static final String BT_XML_NAV_TO_POSE = BT_XML_DIR + "navigate_to_pose_no_spin.xml";
+    public static final String PRECISE_TREE = BT_XML_DIR + "navigate_to_pose_precise.xml";
     private static final String BT_XML_NAV_THROUGH_POSES = BT_XML_DIR + "navigate_through_poses_no_spin.xml";
 
     /** 位姿持久化文件后缀(每张地图独立) */
@@ -178,7 +181,7 @@ public class MapController {
     @Autowired
     private ObstacleGuardService obstacleGuardService;
 
-    /** 传感器近距离噪声过滤(m)。自身遮挡已交给 footprint 自动清除,这里只过滤贴着镜头的噪点 */
+    /** 传感器近距离噪声过滤(m)。自身回波由上游滤除，保留尾部凹口内的障碍 */
     private static final double SENSOR_MIN_RANGE = 0.05;
 
     /** 膨胀半径(m),footprint 之外再留的安全缓冲 */
@@ -191,7 +194,7 @@ public class MapController {
      * 膨胀层给的 253 及以下代价一律不算碰撞 —— INFLATE 只让它"尽量离远点"(cost_penalty)，
      * 挡不住它把车身贴着墙规划。要硬性留出车身余量只能把 footprint 本身撑大。
      * ⚠ 等效车宽 = 2.1 + 2×padding。0.30(2.7m)时现场持续规划失败(2026-09-14，和参考点/转弯半径问题叠加，未单独验证)，先降到 0.15。
-     * ⚠ 不要加到 local_costmap：那边 footprint_clearing 会把车身外 padding 范围内的真障碍一起清掉。
+     * 局部代价地图独立设置。两层均禁用 footprint_clearing，避免抹掉尾部两侧的真障碍。
      */
     @Value("${ros.nav2.footprint-padding:0.15}")
     private double globalFootprintPadding;
@@ -750,9 +753,9 @@ public class MapController {
      * 扒粮机 AGV 适配说明(前轮转向+后轮辅助转向,车长5.5m。底盘能原地旋转(VW1002=1)，但 Nav2 这边
      * 没接 —— RobotHardwareService#twistToPlcCommand 线速度接近0的纯旋转指令直接停车):
      *
-     *   ① footprint(非圆形): 用 FP_* 精确描述车体轮廓(按 base_link 平移后写入),代替旧的
-     *      圆形 robot_radius。车体自身反射点自动落在 footprint 内,由
-     *      footprint_clearing_enabled 清除,不再需要按半径盲目过滤一整圈。
+     *   ① footprint(非圆形): 用 ParkingBay 的八点轮廓(按 base_link 平移后写入),代替旧的
+     *      圆形 robot_radius。自身回波由上游过滤，
+     *      关闭凸多边形清障，保留后部两侧回波。
      *
      *   ② min/max_obstacle_height = -1.0 ~ 1.0
      *      数据源是 LaserScan：costmap 把扫描点投到 global_frame 时 z = 雷达在 camera_init 里的高度 ≈ 0
@@ -770,7 +773,7 @@ public class MapController {
      *      连自己的车头车尾都看不全。
      */
     /**
-     * 写 Nav2 参数时生成两份行为树。行驶时按时间和底盘位移双重限频，静止等舵不按时钟重算。
+     * 写 Nav2 参数时生成普通、精停、多目标三份行为树。行驶时按时间和底盘位移双重限频，静止等舵不按时钟重算。
      * 跟踪失败保留障碍，等待后重新规划。
      */
     private void writeBtXmlFiles(Path directory) throws IOException {
@@ -800,7 +803,7 @@ public class MapController {
         String header = "<root main_tree_to_execute=\"MainTree\">\n"
                 + "  <BehaviorTree ID=\"MainTree\">\n"
                 + "    <RecoveryNode number_of_retries=\"2\" name=\"NavigateRecovery\">\n";
-        String follow = "          <FollowPath path=\"{path}\" controller_id=\"FollowPath\"/>\n";
+        String follow = "          <FollowPath path=\"{path}\" controller_id=\"FollowPath\" goal_checker_id=\"general_goal_checker\"/>\n";
         String recovery =
                   "      <ReactiveFallback name=\"RecoveryFallback\">\n"
                 + "        <GoalUpdated/>\n"
@@ -824,6 +827,8 @@ public class MapController {
                 + recovery;
 
         Files.write(directory.resolve(Paths.get(BT_XML_NAV_TO_POSE).getFileName()), navToPose.getBytes(StandardCharsets.UTF_8));
+        Files.write(directory.resolve(Paths.get(PRECISE_TREE).getFileName()),
+                navToPose.replace("general_goal_checker","approach_goal_checker").getBytes(StandardCharsets.UTF_8));
         Files.write(directory.resolve(Paths.get(BT_XML_NAV_THROUGH_POSES).getFileName()), navThroughPoses.getBytes(StandardCharsets.UTF_8));
     }
 
@@ -840,7 +845,8 @@ public class MapController {
         if (!Double.isFinite(planningTimeS) || planningTimeS <= 0) {
             throw new IllegalArgumentException("ros.nav2.max-planning-time-s 必须为正数");
         }
-        writeBtXmlFiles(Paths.get(BT_XML_DIR));
+        Path configDirectory = Paths.get(filePath).toAbsolutePath().getParent();
+        writeBtXmlFiles(configDirectory.resolve(BT_SUBDIRECTORY));
 
         // 转向几何：一处配置(plc.wheel.*)，这里、舵角换算、避障走廊、导航目标换算全用它
         double steerCx = obstacleGuardService.getSteerCenterX();
@@ -852,7 +858,7 @@ public class MapController {
                 String.format(java.util.Locale.ROOT,"%.2f", minTurnRadius));
 
         String lattice=stateLatticeEnabled ? org.jeecg.modules.ros2.service.LatticePrimitives.install(
-                Paths.get(filePath).toAbsolutePath().getParent(),minTurnRadius,planningTimeS,
+                configDirectory,minTurnRadius,planningTimeS,
                 reversePenalty,changePenalty,nonStraightPenalty) : "";
         if (stateLatticeEnabled) {
             ManeuverService service=demoManeuvers==null || mapYamlPath==null || mapYamlPath.isEmpty()?null:demoManeuvers.getObject();
@@ -910,10 +916,10 @@ public class MapController {
                 + "    tf_broadcast: true\n"
                 + "    set_initial_pose: true\n"
                 + "    initial_pose:\n"
-                + "      x: " + String.format("%.4f", initX) + "\n"
-                + "      y: " + String.format("%.4f", initY) + "\n"
+                + "      x: " + String.format(java.util.Locale.ROOT,"%.4f", initX) + "\n"
+                + "      y: " + String.format(java.util.Locale.ROOT,"%.4f", initY) + "\n"
                 + "      z: 0.0\n"
-                + "      yaw: " + String.format("%.4f", initTheta) + "\n"
+                + "      yaw: " + String.format(java.util.Locale.ROOT,"%.4f", initTheta) + "\n"
                 + "\n"
                 + "bt_navigator:\n"
                 + "  ros__parameters:\n"
@@ -942,20 +948,26 @@ public class MapController {
                 + "    min_theta_velocity_threshold: 0.001\n"
                 + "    failure_tolerance: 0.3\n"
                 + "    progress_checker_plugin: progress_checker\n"
-                + "    goal_checker_plugins: [general_goal_checker]\n"
+                + "    goal_checker_plugins: [general_goal_checker, approach_goal_checker]\n"
                 + "    controller_plugins: [FollowPath]\n"
                 + "    progress_checker:\n"
                 + "      plugin: nav2_controller::SimpleProgressChecker\n"
                 + "      required_movement_radius: 0.10\n"
                 + "      movement_time_allowance: " + (progressAllowanceS + steeringPauseMaxS + 3.0) + "\n"
+                // Do not finish a generated approach in the middle of a short steering arc.
+                + "    approach_goal_checker:\n"
+                + "      stateful: True\n"
+                + "      plugin: nav2_controller::SimpleGoalChecker\n"
+                + "      xy_goal_tolerance: 0.08\n"
+                + "      yaw_goal_tolerance: " + String.format(java.util.Locale.ROOT,"%.2f", yawGoalTolerance) + "\n"
                 + "    general_goal_checker:\n"
                 + "      stateful: True\n"
                 + "      plugin: nav2_controller::SimpleGoalChecker\n"
                 // ⚠ 朝向默认不检查(3.15 rad > π)。这台车不能靠控制器原地转来对朝向，RPP 为了凑 0.25rad
                 //   只能在终点前后来回倒着磨，现场表现为"到了目标一直左右转调整身位"(2026-09-14)。
                 //   需要精确停车的目标由 ManeuverService 到达后原地转 + 平移对位
-                + "      xy_goal_tolerance: " + String.format("%.2f", xyGoalTolerance) + "\n"
-                + "      yaw_goal_tolerance: " + String.format("%.2f", yawGoalTolerance) + "\n"
+                + "      xy_goal_tolerance: " + String.format(java.util.Locale.ROOT,"%.2f", xyGoalTolerance) + "\n"
+                + "      yaw_goal_tolerance: " + String.format(java.util.Locale.ROOT,"%.2f", yawGoalTolerance) + "\n"
                 + "    FollowPath:\n"
                 + "      plugin: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController\n"
                 + "      desired_linear_vel: 0.3\n"
@@ -1001,16 +1013,16 @@ public class MapController {
                 + "      obstacle_layer:\n"
                 + "        plugin: nav2_costmap_2d::ObstacleLayer\n"
                 + "        enabled: True\n"
-                + "        footprint_clearing_enabled: True\n"    // ① 车体自身反射点落在 footprint 内自动清除
+                + "        footprint_clearing_enabled: False\n"    // Humble 以凸多边形清障，不能抹掉台阶两侧的真障碍
                 + "        observation_sources: scan\n"
                 + "        scan:\n"
                 + "          topic: /scan_obstacles\n"
                 + "          data_type: LaserScan\n"
                 + "          min_obstacle_height: -1.0\n"         // ② 见方法注释：LaserScan 点的 z≈0，不能在这里再按高度切
                 + "          max_obstacle_height: 1.0\n"
-                + "          obstacle_min_range: " + String.format("%.2f", SENSOR_MIN_RANGE) + "\n"
+                + "          obstacle_min_range: " + String.format(java.util.Locale.ROOT,"%.2f", SENSOR_MIN_RANGE) + "\n"
                 + "          obstacle_max_range: 5.5\n"
-                + "          raytrace_min_range: " + String.format("%.2f", SENSOR_MIN_RANGE) + "\n"
+                + "          raytrace_min_range: " + String.format(java.util.Locale.ROOT,"%.2f", SENSOR_MIN_RANGE) + "\n"
                 + "          raytrace_max_range: 8.0\n"
                 // ④ inf_is_valid 必须开。pc2scan 配的是 use_inf:True,没打到东西的角度输出 inf;
                 //    而 nav2 默认 inf_is_valid:False 会把 inf 射线整条丢弃,不参与清障。
@@ -1024,7 +1036,7 @@ public class MapController {
                 + "      inflation_layer:\n"
                 + "        plugin: nav2_costmap_2d::InflationLayer\n"
                 + "        cost_scaling_factor: 3.0\n"
-                + "        inflation_radius: " + String.format("%.2f", INFLATE) + "\n"  // ③
+                + "        inflation_radius: " + String.format(java.util.Locale.ROOT,"%.2f", INFLATE) + "\n"  // ③
                 + "      always_send_full_costmap: True\n"
                 + "\n"
                 // ─────────────────────────────────────────────────────────────
@@ -1040,7 +1052,7 @@ public class MapController {
                 + "      robot_base_frame: " + NAV_BASE_FRAME + "\n"
                 + "      transform_tolerance: 0.5\n"
                 + "      footprint: \"" + footprint + "\"\n"
-                + "      footprint_padding: " + String.format("%.2f", globalFootprintPadding) + "\n"  // 见 globalFootprintPadding
+                + "      footprint_padding: " + String.format(java.util.Locale.ROOT,"%.2f", globalFootprintPadding) + "\n"  // 见 globalFootprintPadding
                 + "      resolution: 0.05\n"
                 + "      track_unknown_space: true\n"
                 + "      plugins: [static_layer, obstacle_layer, inflation_layer]\n"
@@ -1050,16 +1062,16 @@ public class MapController {
                 + "      obstacle_layer:\n"
                 + "        plugin: nav2_costmap_2d::ObstacleLayer\n"
                 + "        enabled: True\n"
-                + "        footprint_clearing_enabled: True\n"    // ① 同局部代价地图
+                + "        footprint_clearing_enabled: False\n"    // 保留凹口及全局外扩区障碍
                 + "        observation_sources: scan\n"
                 + "        scan:\n"
                 + "          topic: /scan_obstacles\n"
                 + "          data_type: LaserScan\n"
                 + "          min_obstacle_height: -1.0\n"         // ② 见方法注释：LaserScan 点的 z≈0，不能在这里再按高度切
                 + "          max_obstacle_height: 1.0\n"
-                + "          obstacle_min_range: " + String.format("%.2f", SENSOR_MIN_RANGE) + "\n"
+                + "          obstacle_min_range: " + String.format(java.util.Locale.ROOT,"%.2f", SENSOR_MIN_RANGE) + "\n"
                 + "          obstacle_max_range: 5.5\n"
-                + "          raytrace_min_range: " + String.format("%.2f", SENSOR_MIN_RANGE) + "\n"
+                + "          raytrace_min_range: " + String.format(java.util.Locale.ROOT,"%.2f", SENSOR_MIN_RANGE) + "\n"
                 + "          raytrace_max_range: 8.0\n"
                 // ④ inf_is_valid 必须开。pc2scan 配的是 use_inf:True,没打到东西的角度输出 inf;
                 //    而 nav2 默认 inf_is_valid:False 会把 inf 射线整条丢弃,不参与清障。
@@ -1073,7 +1085,7 @@ public class MapController {
                 + "      inflation_layer:\n"
                 + "        plugin: nav2_costmap_2d::InflationLayer\n"
                 + "        cost_scaling_factor: 3.0\n"
-                + "        inflation_radius: " + String.format("%.2f", INFLATE) + "\n"  // ③
+                + "        inflation_radius: " + String.format(java.util.Locale.ROOT,"%.2f", INFLATE) + "\n"  // ③
                 + "      always_send_full_costmap: True\n"
                 + "\n"
                 + "map_server:\n"
@@ -1119,10 +1131,10 @@ public class MapController {
                 + "      analytic_expansion_max_length: 6.0\n"
                 // 倒车代价倍数。2.0 时点车正后方几米的目标，Smac 宁可往前开出去掉头绕一圈也不倒(2026-09-14 现场)。
                 // ⚠ 调小让它愿意倒车后，还受 Java 侧 plc.reverse.max-distance-m(单段倒车上限)约束
-                + "      reverse_penalty: " + String.format("%.2f", reversePenalty) + "\n"
+                + "      reverse_penalty: " + String.format(java.util.Locale.ROOT,"%.2f", reversePenalty) + "\n"
                 // 左右换向(左打舵↔右打舵)代价。0 时规划器随意左右交替，关了平滑之后路径就是一截截小弯(2026-09-15)
-                + "      change_penalty: " + String.format("%.2f", changePenalty) + "\n"
-                + "      non_straight_penalty: " + String.format("%.2f", nonStraightPenalty) + "\n"
+                + "      change_penalty: " + String.format(java.util.Locale.ROOT,"%.2f", changePenalty) + "\n"
+                + "      non_straight_penalty: " + String.format(java.util.Locale.ROOT,"%.2f", nonStraightPenalty) + "\n"
                 + "      cost_penalty: 2.0\n"
                 + "      retrospective_penalty: 0.015\n"
                 + "      lookup_table_size: 20.0\n"
@@ -1739,7 +1751,8 @@ public class MapController {
                             || line.startsWith("reverse_limit_m:") || line.startsWith("shift_margin_m:") || line.startsWith("turn_margin_m:")
                             || line.contains("SmacPlannerLattice") || line.startsWith("lattice_filepath:") || line.startsWith("movement_time_allowance:") || line.startsWith("planner_plugins:")
                             || line.startsWith("rotation_penalty:") || line.startsWith("analytic_expansion_max_length:") || line.startsWith("tolerance:")
-                            || line.startsWith("max_planning_time:") || line.startsWith("minimum_turning_radius:") || line.startsWith("downsample_costmap:")
+                            || line.startsWith("goal_checker_plugins:") || line.startsWith("xy_goal_tolerance:")
+                            || line.startsWith("footprint_clearing_enabled:") || line.startsWith("max_planning_time:") || line.startsWith("minimum_turning_radius:") || line.startsWith("downsample_costmap:")
                             || line.startsWith("use_collision_detection:") || line.startsWith("default_nav_to_pose_bt_xml:"))
                     .collect(java.util.stream.Collectors.toList()));
         } catch (IOException e) {
@@ -1838,6 +1851,41 @@ public class MapController {
         if (!draft.mapName.equals(currentMapName())) throw new IllegalArgumentException("请先加载车位所属地图");
         StaticGrid grid = loadStaticGrid(draft.mapName, true);
         if (grid == null) throw new IllegalStateException("无法读取当前地图的栅格和坐标");
+        return calculateStraightBay(draft, grid);
+    }
+
+    // 仅试算，不修改原车位或已保存的多段路线。相同车头方向下雷达和底盘中心平移量相同。
+    public synchronized List<Map<String,Object>> nearbyParking(ParkingBay draft) throws IOException {
+        if (draft == null) throw new IllegalArgumentException("请先指定车位");
+        DemoRoute.validateMapName(draft.mapName);
+        DemoRoute.validatePose(draft.parking);
+        if (!draft.mapName.equals(currentMapName())) throw new IllegalArgumentException("请先加载车位所属地图");
+        StaticGrid grid = loadStaticGrid(draft.mapName, true);
+        if (grid == null) throw new IllegalStateException("无法读取当前地图");
+        List<Map<String,Object>> candidates = new ArrayList<>();
+        double yaw = draft.parking[2], c = Math.cos(yaw), s = Math.sin(yaw);
+        for (double delta : new double[]{0.10, 0.25, 0.50}) {
+            for (int[] axis : new int[][]{{0,1},{0,-1},{1,0},{-1,0}}) {
+                ParkingBay bay = new ParkingBay();
+                bay.mapName = draft.mapName;
+                double forward = axis[0]*delta, left = axis[1]*delta;
+                bay.parking = new double[]{draft.parking[0]+forward*c-left*s,
+                        draft.parking[1]+forward*s+left*c, yaw};
+                Map<String,Object> checked;
+                try { checked = calculateStraightBay(bay, grid); }
+                catch (IllegalArgumentException unavailable) { continue; }
+                if (!Boolean.TRUE.equals(checked.get("clear"))) continue;
+                checked.put("offsetLeftM", left);
+                checked.put("offsetForwardM", forward);
+                candidates.add(checked);
+            }
+            if (candidates.size() >= 4) break;
+        }
+        candidates.sort((a,b) -> Integer.compare((int)b.get("extraClearanceCm"), (int)a.get("extraClearanceCm")));
+        return candidates;
+    }
+
+    private Map<String,Object> calculateStraightBay(ParkingBay draft, StaticGrid grid) {
         ManeuverService maneuvers = demoManeuvers.getObject();
         double pad = getGlobalFootprintPadding();
         // Longer straight sweeps contain every shorter sweep. Search to the configured reverse limit and map bound.
@@ -1859,7 +1907,7 @@ public class MapController {
             double c=Math.cos(p[2]), s=Math.sin(p[2]);
             double cx=p[0]+c*ObstacleGuardService.CHASSIS_X-s*ObstacleGuardService.CHASSIS_Y;
             double cy=p[1]+s*ObstacleGuardService.CHASSIS_X+c*ObstacleGuardService.CHASSIS_Y;
-            double radius=maneuvers.parkingRotationRadius(pad);
+            double radius=maneuvers.parkingRotationRadius(pad) + ParkingBoxPlanner.ENTRY_RESERVE_M;
             int nearest=-1;
             for(int cm=tail;cm<=safe;cm+=10) {
                 double[][] disc=ParkingBoxPlanner.turningArea(cx+c*cm/100.0,cy+s*cm/100.0,radius);
@@ -1914,9 +1962,30 @@ public class MapController {
             if (step.lateral() && !service.allowsParkingShift(step.value)) {
                 throw new IllegalArgumentException("第 " + (i+1) + " 段超过单次平移上限");
             }
-            double[][] sweep = step.sweep(pose, pad, step.rotation() ? service.parkingRotationRadius(pad) : 0);
-            sweeps.add(sweep);
-            if (scanGrid(grid, sweep, 50, blocked, true) > 0) conflicts.add(i + 1);
+            if (step.rotation()) {
+                // 逐角度查完整车身。前端按一个动作一次填充，避免重叠区域反复着色。
+                List<double[]> outline = new ArrayList<>();
+                int before = blocked.size();
+                LatticeSweep turn = new LatticeSweep(pose,Math.toRadians(step.signed()),service.latticeTurnMargin(pad));
+                double c=Math.cos(pose[2]), s=Math.sin(pose[2]);
+                double[] center={pose[0]+c*ObstacleGuardService.CHASSIS_X-s*ObstacleGuardService.CHASSIS_Y,
+                        pose[1]+s*ObstacleGuardService.CHASSIS_X+c*ObstacleGuardService.CHASSIS_Y};
+                for (int k=0;k<turn.size();k++) {
+                    double[][] box=turn.footprint(k);
+                    if (blocked.size()==before) scanGrid(grid,box,50,blocked,true);
+                    // 各轮廓同向，沿内部公共点往返，Canvas 非零环绕填充显示并集。
+                    outline.add(center);
+                    java.util.Collections.addAll(outline,box);
+                    outline.add(box[0]);
+                    outline.add(center);
+                }
+                sweeps.add(outline.toArray(new double[0][]));
+                if (blocked.size()!=before) conflicts.add(i+1);
+            } else {
+                double[][] sweep = step.sweep(pose,pad,0);
+                sweeps.add(sweep);
+                if (scanGrid(grid,sweep,50,blocked,true)>0) conflicts.add(i+1);
+            }
             pose = step.at(pose, 1);
         }
         Map<String, Object> result = new java.util.LinkedHashMap<>();
@@ -2272,7 +2341,7 @@ public class MapController {
     }
 
     /**
-     * Sweep the whole rectangle around the chassis centre. Distance is signed travel
+     * Sweep the complete footprint around the chassis centre. Distance is signed travel
      * along the arc, not radial clearance to a parallel wall. Read the grid once.
      */
     public double predictedWallDistance(double[] radar, double curvature, double travel) {
@@ -2300,7 +2369,7 @@ public class MapController {
         if (count < 1 || count > 2048) throw new IllegalArgumentException("预测范围超出地图采样限制");
         double step = travel / count, pad = Math.abs(step) * cornerFactor / 2;
         if (curvature == 0.0) {
-            // 直行的连续扫掠是同宽矩形，只延长纵向。倒车从区间后端向正 X 扫。
+            // 直行的连续扫掠保留尾部台阶，只延长纵向。倒车从区间后端向正 X 扫。
             for (int i = 0; i < count; i++) {
                 double offset = step > 0 ? i * step : (i + 1) * step;
                 double[] start = {radar[0] + c * offset, radar[1] + s * offset, yaw};

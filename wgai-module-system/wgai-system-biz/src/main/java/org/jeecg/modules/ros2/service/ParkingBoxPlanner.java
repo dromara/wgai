@@ -76,6 +76,9 @@ public final class ParkingBoxPlanner {
         return best;
     }
 
+    // 对正点还应容纳接近段实际停车误差，避免旋转圆恰好贴住墙面。
+    public static final double ENTRY_RESERVE_M = 0.32;
+
     public ParkingBay recognize(Grid grid,double resolution,double pad,double radius,DoublePredicate allowed) {
         if(!(resolution>=.005 && resolution<=.25 && radius>0 && Double.isFinite(radius)))
             throw new IllegalArgumentException("地图分辨率或旋转净空参数无效");
@@ -102,7 +105,7 @@ public final class ParkingBoxPlanner {
             if(open>=8) { mouth=u-.7;break; }
         }
         if(!Double.isFinite(mouth)) throw new IllegalArgumentException("沿中线未找到两侧均开阔的库口");
-        double r=max(radius,hypot(max(REAR,FRONT)+pad,HALF+pad));
+        double r=max(radius,hypot(max(REAR,FRONT)+pad,HALF+pad)) + ENTRY_RESERVE_M;
         for(int dm=(int)ceil((mouth+REAR+pad+resolution)*10);dm<=200;dm++) {
             double distance=dm/10.0;
             if(!grid.free(ParkingBay.sweptFootprint(p,distance,pad))) break;

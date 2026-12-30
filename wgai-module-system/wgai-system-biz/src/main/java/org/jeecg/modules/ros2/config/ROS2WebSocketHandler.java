@@ -299,6 +299,9 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
                 case "/rosout":
                     handleNavigationLog(msg);
                     break;
+                case "/follow_path/_action/status":
+                    if (followPathStatus!=null) followPathStatus.accept(msg);
+                    break;
                 case "/navigate_to_pose/_action/status": //导航状态位姿
                     handleNavStatus(msg);
                     break;
@@ -868,6 +871,11 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
 
     // ======================== cmd_vel ========================
 
+    private boolean lastVelocityStopped;
+    private long lastVelocityPushMs;
+    private Consumer<JsonObject> followPathStatus;
+    public void setFollowPathStatus(Consumer<JsonObject> listener) { followPathStatus=listener; }
+
     private void handleCmdVel(String topic, JsonObject msg) {
         try {
             JsonObject linear  = msg.getAsJsonObject("linear");
@@ -883,10 +891,6 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             JSONObject velData = new JSONObject();
             velData.put("linear",  linearX);
             velData.put("angular", angularZ);
-            pushService.pushToAll("cmd_vel_update", velData);
-
-            velocityService.handleVelocityMessage(msg);
-
             long now = System.currentTimeMillis();
             lastAnyCmdVelMs = now;
             boolean smoothed = "/cmd_vel_smoothed".equals(topic);
@@ -894,6 +898,14 @@ public class ROS2WebSocketHandler extends TextWebSocketHandler {
             if ((smoothed || now - lastSmoothedCmdVelMs > 500) && !velocityIntercept.test(linearX, angularZ)) {
                 hardwareService.sendVelocity(linearX, angularZ, true);
             }
+            // 先处理控制输入。页面单独限频，停车帧立即显示。
+            boolean stopped=Math.abs(linearX)<=.01 && Math.abs(angularZ)<=.01;
+            if (now-lastVelocityPushMs>=200 || (stopped && !lastVelocityStopped)) {
+                lastVelocityPushMs=now;
+                pushService.pushToAll("cmd_vel_update",velData);
+            }
+            lastVelocityStopped=stopped;
+            velocityService.handleVelocityMessage(msg);
             if (localizationTrace != null) {
                 java.util.Map<String, Object> event = new java.util.LinkedHashMap<>(velData);
                 event.put("topic", topic);

@@ -26,7 +26,7 @@ public final class SteeringCalibrationCheck {
             long ns = base + ms * 1_000_000L;
             if (ms % 1000 == 0) {
                 trace.plc(ns, ns + 2_000_000L, epoch + ms + 2, 0, 0,
-                        feedbackTarget - direction * 0.4, "STOP", "status-poll", straight);
+                        feedbackTarget - direction * 0.4, "STOP", "status-poll", straight, false, 0, 0);
             }
             double phi = sweep * ms / 9000;
             double yaw = direction * phi;

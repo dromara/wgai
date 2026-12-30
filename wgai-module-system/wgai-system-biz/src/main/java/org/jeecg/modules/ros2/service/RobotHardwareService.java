@@ -1,6 +1,5 @@
 package org.jeecg.modules.ros2.service;
 
-import com.github.xingshuangs.iot.protocol.s7.enums.EPlcType;
 import com.github.xingshuangs.iot.protocol.s7.service.S7PLC;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -360,6 +359,7 @@ public class RobotHardwareService {
 
     private static class PlcCommand {
         boolean automatic;
+        long receivedNs;
         final DriveMode mode;
         final int    rpm;       // 写入 VW1004 的转速(减速比之前)
         final double angleDeg;  // 写入 VW1006 的角度(°), 会 ×10 后写入
@@ -432,6 +432,8 @@ public class RobotHardwareService {
     private volatile S7PLC stopPLC,feedbackPLC;
     private final Object pulseLock=new Object();
     private volatile boolean feedbackRequested;
+    // Never acquire the control monitor or perform S7 IO under feedbackLock.
+    private final Object feedbackLock=new Object();
     private long lastChannelTraceNs;
     private static boolean socketUp(S7PLC channel) {
         try { return channel!=null && channel.checkConnected(); }
@@ -449,6 +451,9 @@ public class RobotHardwareService {
         state.put("feedbackRoute",feedback!=null?"feedback":main!=null?"control":"offline");
         state.put("emergencyRoute",stop!=null?"emergency":main!=null?"control":"offline");
         state.put("feedbackSampleMs",lastStatus.getSampledAtMs());
+        state.put("controlNetwork",PlcNetworkChannel.snapshot(main));
+        state.put("feedbackNetwork",PlcNetworkChannel.snapshot(feedback));
+        state.put("emergencyNetwork",PlcNetworkChannel.snapshot(stop));
         return state;
     }
 
@@ -461,19 +466,19 @@ public class RobotHardwareService {
         trace.event("plc-channels",plcChannels());
     }
 
-    private void timing(String channel,String op,String target,long start,long end,String error) {
+    private void timing(String channel,String op,String target,long start,long end,String error,long connectionId) {
         LocalizationTrace trace=localizationTrace;
-        if(trace!=null) trace.plcTiming(channel,op,target,start,end,error);
+        if(trace!=null) trace.plcTiming(channel,op,target,start,end,error,connectionId);
     }
 
     private void monitorTime(String operation,long before) {
-        timing("java","lockWait",operation,before,System.nanoTime(),null);
+        timing("java","lockWait",operation,before,System.nanoTime(),null,0);
     }
 
     private S7PLC openAuxiliary(String role,int timeoutMs) {
         S7PLC client=null;
         try {
-            client=new S7PLC(EPlcType.S200_SMART,plcHost,plcPort,plcRack,plcSlot);
+            client=new PlcNetworkChannel(plcHost,plcPort,plcRack,plcSlot);
             client.setConnectTimeout(600);
             client.setReceiveTimeout(timeoutMs);
             client.readInt16(ADDR_FB_SPEED);
@@ -501,6 +506,8 @@ public class RobotHardwareService {
     private final AtomicBoolean plcFaultActive = new AtomicBoolean(false);
 
     /** 待下发指令缓冲 */
+    private final Object commandBuffer = new Object();
+    private long pendingReceivedNs;
     private volatile double  pendingLinear  = 0;
     private volatile double  pendingAngular = 0;
     private volatile boolean pendingAutoNav = false;
@@ -508,6 +515,7 @@ public class RobotHardwareService {
     private final AtomicLong lastCmdTimeMs  = new AtomicLong(0);
 
     /** 上次实际下发值 (用于 Ramp 平滑) */
+    private long previousAutoWriteNs;
     private volatile int       lastSentRpm         = 0;
     private volatile int       lastSentAngleTenths = 0;
     private volatile DriveMode currentMode         = DriveMode.STOP;
@@ -562,6 +570,13 @@ public class RobotHardwareService {
     /** 最近一次读到的完整状态(供 readStatus 直接返回, statusReadTick 周期刷新) */
     private volatile PlcStatus lastStatus = new PlcStatus();
 
+    // 网卡和路由采样与控制、反馈两个定时任务隔离，下发和急停线程只读取缓存。
+    private final ScheduledExecutorService networkSampler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t=new Thread(r,"plc-network");
+        t.setDaemon(true);
+        return t;
+    });
+
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r, "plc-worker");
         t.setDaemon(true);
@@ -592,23 +607,30 @@ public class RobotHardwareService {
     /** 起 20ms 下发 tick 和 1s 状态读取 tick。手动连接 PLC 时也要走这里补起来，但只起一次 */
     private void ensureTicksStarted() {
         if (!ticksStarted.compareAndSet(false, true)) return;
+        networkSampler.scheduleWithFixedDelay(() -> {
+            if (!connected.get() || shuttingDown.get()) return;
+            PlcNetworkChannel.poll(s7PLC,"控制");
+            PlcNetworkChannel.poll(feedbackPLC,"反馈");
+            PlcNetworkChannel.poll(stopPLC,"急停");
+        },0,1,TimeUnit.SECONDS);
         scheduler.scheduleAtFixedRate(this::sendTick,      100, 20, TimeUnit.MILLISECONDS);
-        // 单个轮询任务串行读取。仅长按等待模式确认时加快，第一帧反馈无需等一秒。
-        scheduler.scheduleAtFixedRate(new Runnable() {
+        // The serial reader cannot build a backlog even on a slow network.
+        scheduler.scheduleWithFixedDelay(new Runnable() {
             private long nextRead;
             @Override public void run() {
                 long now = System.nanoTime();
                 channelTrace(false);
-                boolean active=feedbackRequested || preSteering || straightRelease || maneuverActive.get() || lastSentRpm!=0 || (guardedJog && !manualPowered);
-                if (nextRead != 0 && now < nextRead && !active) return;
-                // One complete feedback block serves steering, mode confirmation and status.
-                if(!guardedJog && System.currentTimeMillis()-lastStatus.getSampledAtMs()>=0 &&
-                        System.currentTimeMillis()-lastStatus.getSampledAtMs()<150) return;
+                boolean active=feedbackRequested || preSteering || straightRelease || maneuverActive.get()
+                        || lastSentRpm!=0 || guardedJog || lastStatus.isWalking() || hasPending.get()
+                        || System.currentTimeMillis()-lastCmdTimeMs.get()<1000;
+                if(nextRead!=0 && now<nextRead && !active) return;
+                long age=System.currentTimeMillis()-lastStatus.getSampledAtMs();
+                if(active && age>=0 && age<100) return;
                 nextRead = now + TimeUnit.MILLISECONDS.toNanos(950);
                 feedbackRequested=false;
                 statusReadTick();
             }
-        }, 200, 200, TimeUnit.MILLISECONDS);
+        }, 100, 50, TimeUnit.MILLISECONDS);
     }
 
     @PreDestroy
@@ -616,6 +638,7 @@ public class RobotHardwareService {
         shuttingDown.set(true);
         log.info("⏹ 底盘服务关闭中...");
         try { forceStop(); } catch (Exception ignored) {}
+        networkSampler.shutdownNow();
         scheduler.shutdownNow();
         disconnectPlc();
     }
@@ -647,11 +670,15 @@ public class RobotHardwareService {
             pendingAngular = 0;
             return;
         }
-        pendingLinear  = linear;
-        pendingAngular = angular;
-        pendingAutoNav = autoNav;
-        hasPending.set(true);
-        lastCmdTimeMs.set(System.currentTimeMillis());
+        // 缓冲锁不做任何 I/O。慢写期间覆盖中间帧，线速和角速取自同一条消息。
+        synchronized (commandBuffer) {
+            pendingLinear  = linear;
+            pendingAngular = angular;
+            pendingAutoNav = autoNav;
+            pendingReceivedNs=System.nanoTime();
+            lastCmdTimeMs.set(System.currentTimeMillis());
+            hasPending.set(true);
+        }
     }
 
     /** 硬件级紧急停车: 先脉冲 PLC 侧急停位, 再清除方向控制位 + 速度归零, 不经过任何缓冲 */
@@ -676,6 +703,7 @@ public class RobotHardwareService {
         pendingAngular = 0;
         lastCmdTimeMs.set(0);
         long assertedNs = 0, clearedNs = 0;
+        long assertConnection=0,clearConnection=0;
         boolean independent=false;
         boolean writeFailed = false;
         try {
@@ -691,6 +719,7 @@ public class RobotHardwareService {
                         assertStart=System.nanoTime();
                         dedicated.writeBoolean(ADDR_SYS_STOP,true);
                         assertedNs=assertEnd=System.nanoTime();
+                        assertConnection=PlcNetworkChannel.wrote(dedicated,ADDR_SYS_STOP);
                         independent=true;
                     } catch(Exception unavailable) {
                         assertEnd=System.nanoTime();
@@ -716,6 +745,7 @@ public class RobotHardwareService {
                     try {
                         dedicated.writeBoolean(ADDR_SYS_STOP,false);
                         clearedNs=System.nanoTime();
+                        clearConnection=PlcNetworkChannel.wrote(dedicated,ADDR_SYS_STOP);
                     } catch(Exception e) { clearError=e.getClass().getSimpleName(); throw e; }
                     finally {clearEnd=System.nanoTime();}
                 } else if(assertedNs!=0 && writeBit(ADDR_SYS_STOP,false)) clearedNs=System.nanoTime();
@@ -728,8 +758,8 @@ public class RobotHardwareService {
         }
         if (localizationTrace == null) return;
         java.util.Map<String, Object> event = new java.util.LinkedHashMap<>();
-        if(assertStart!=0) timing("emergency","assert",ADDR_SYS_STOP,assertStart,assertEnd,assertError);
-        if(clearStart!=0) timing("emergency","clear",ADDR_SYS_STOP,clearStart,clearEnd,clearError);
+        if(assertStart!=0) timing("emergency","assert",ADDR_SYS_STOP,assertStart,assertEnd,assertError,assertConnection);
+        if(clearStart!=0) timing("emergency","clear",ADDR_SYS_STOP,clearStart,clearEnd,clearError,clearConnection);
         event.put("requestedEpochMs", requestedEpochMs);
         event.put("latchLockWaitMs",latchWait/1e6);
         event.put("pulseLockWaitMs",pulseWait/1e6);
@@ -880,6 +910,7 @@ public class RobotHardwareService {
         m.put("enabled",              plcEnabled);
         m.put("connected",            connected.get());
         m.put("bridgePreheat",        plcBridgeEnabled);
+        m.put("channels",             plcChannels());
         m.put("host",                 plcHost);
         m.put("port",                 plcPort);
         m.put("rack",                 plcRack);
@@ -1127,7 +1158,7 @@ public class RobotHardwareService {
             log.info("[PLC机动·寄存器] {}(模式)={} | {}(速度)={} | {}={} | {}={} | {} | {}",
                     ADDR_MODE, kind == ManeuverKind.ROTATE ? 1 : 2, ADDR_SPEED, r,
                     ADDR_FORWARD, dir > 0, ADDR_BACKWARD, dir < 0, dirTxt,
-                    !plcEnabled ? "未写PLC(plc.enabled=false，仅演算)" : (connected.get() ? "已写PLC" : "未写PLC(PLC未连接)"));
+                    !plcEnabled ? "未写PLC(plc.enabled=false，仅演算)" : (connected.get() ? "控制连接 "+PlcNetworkChannel.description(s7PLC) : "未写PLC(PLC未连接)"));
         }
     }
 
@@ -1837,7 +1868,7 @@ public class RobotHardwareService {
         }
 
         String wire = !plcEnabled ? "未写PLC(plc.enabled=false，仅演算)"
-                : (connected.get() ? "已写PLC" : "未写PLC(PLC未连接)");
+                : (connected.get() ? "控制连接 "+PlcNetworkChannel.description(s7PLC) : "未写PLC(PLC未连接)");
 
         log.info("[PLC测试] 动作={} | 速度={} | 角度={} | 保持={}ms | {}",
                 code, rpm, fmtAngle(angleTenths), hold, wire);
@@ -2085,9 +2116,12 @@ public class RobotHardwareService {
                 return;
             }
 
-            if (!hasPending.get()) return;
-            hasPending.set(false);
-            PlcCommand cmd = twistToPlcCommand(pendingLinear, pendingAngular, pendingAutoNav);
+            PlcCommand cmd;
+            synchronized (commandBuffer) {
+                if (!hasPending.getAndSet(false)) return;
+                cmd = twistToPlcCommand(pendingLinear, pendingAngular, pendingAutoNav);
+                cmd.receivedNs=pendingReceivedNs;
+            }
             if (allowsParkingVelocity(cmd.linear, cmd.automatic)) executeCommand(cmd);
 
         } catch (Exception e) {
@@ -2222,6 +2256,25 @@ public class RobotHardwareService {
         }
     }
 
+    // S7 模式切换和预打舵可能阻塞多拍。先检查该拍本身的时间，不能借后一条指令给旧指令续期。
+    private boolean invalidated(PlcCommand cmd) {
+        if (!cmd.automatic || cmd.receivedNs==0 || cmd.mode==DriveMode.STOP) return false;
+        long age=System.nanoTime()-cmd.receivedNs;
+        if (age<0 || age>TimeUnit.MILLISECONDS.toNanos(watchdogMs)) return true;
+        synchronized (commandBuffer) {
+            return lastCmdTimeMs.get()==0 || (hasPending.get() && (!pendingAutoNav
+                    || !(Math.abs(pendingLinear)>.01) || Math.signum(pendingLinear)!=Math.signum(cmd.linear)));
+        }
+    }
+
+    private void writePreSteer(PlcCommand cmd,int angle) throws Exception {
+        if (cmd.automatic && plcEnabled) writeDrivePair(0,angle);
+        else {
+            writeInt16Periodic(ADDR_ANGLE,angle);
+            writeInt16Periodic(ADDR_SPEED,0);
+        }
+    }
+
     private void executeCommandLocked(PlcCommand cmd) throws Exception {
         if (guardedJog) return;
         if(cmd.mode!=DriveMode.STOP && (plcFaultActive.get() || emergencyStopActive.get())) return;
@@ -2230,6 +2283,10 @@ public class RobotHardwareService {
             return;
         }
         if (!allowsParkingVelocity(cmd.linear, cmd.automatic)) return;
+        if (invalidated(cmd)) {
+            if (currentMode!=DriveMode.STOP) forceStop();
+            return;
+        }
         if(straightRelease && cmd.mode!=DriveMode.STOP &&
                 (!cmd.automatic || cmd.mode!=DriveMode.STRAIGHT_BACKWARD || cmd.angleDeg!=0 || !straightReleaseReady())) {
             forceStop();
@@ -2244,8 +2301,7 @@ public class RobotHardwareService {
                 && cmd.mode!=DriveMode.STOP) {
             if (directionGate.holdTarget(System.nanoTime()/1_000_000L,cmd.mode!=currentMode,
                     lastSentAngleTenths/10.0,cmd.angleDeg,readSteerFeedbackDeg(),steerReadyTolDeg)) {
-                writeInt16Periodic(ADDR_ANGLE,lastSentAngleTenths);
-                writeInt16Periodic(ADDR_SPEED,0);
+                writePreSteer(cmd,lastSentAngleTenths);
                 return;
             }
         }
@@ -2290,8 +2346,7 @@ public class RobotHardwareService {
 
         if (preSteering) {
             // 目标角度直接给(不走 ramp)，让舵轮尽快转；速度 0、方向位 0，车不会动
-            writeInt16Periodic(ADDR_ANGLE, angleTenths);
-            writeInt16Periodic(ADDR_SPEED, 0);
+            writePreSteer(cmd,angleTenths);
             lastSentAngleTenths = angleTenths;
             lastSentRpm = 0;
             double fb = readSteerFeedbackDeg();
@@ -2310,6 +2365,8 @@ public class RobotHardwareService {
                 logControlCommand(cmd, 0, angleTenths);
                 return;
             }
+            if (invalidated(cmd) || emergencyStopActive.get() || plcFaultActive.get()
+                    || (cmd.automatic && (lastStatus.isExternalStop() || obstacleBlocksAutoNav()))) return;
             writeBit(cmd.mode == DriveMode.STRAIGHT_BACKWARD ? ADDR_BACKWARD : ADDR_FORWARD, true);
             powered = cmd.mode;
             preSteering = false;
@@ -2323,7 +2380,7 @@ public class RobotHardwareService {
         double fbNow = readSteerFeedbackDeg();
         // A synchronous S7 read may have reported a fault or spanned a stop.
         // Never let the command computed before that read restart the chassis.
-        if(plcFaultActive.get() || emergencyStopActive.get() ||
+        if(invalidated(cmd) || plcFaultActive.get() || emergencyStopActive.get() ||
                 (cmd.automatic && plcEnabled && !Double.isFinite(fbNow)) ||
                 (cmd.automatic && (lastStatus.isExternalStop() || obstacleBlocksAutoNav()
                         || straightRelease && !straightReleaseReady()))) {
@@ -2334,16 +2391,28 @@ public class RobotHardwareService {
             targetRpm = Math.min(targetRpm, steerSlowRpm);
         }
 
-        int rampedRpm = rampStep(lastSentRpm, targetRpm, RPM_RAMP);
+        // 旧速度订阅每 200ms 一次。新输入更密时按实逝时间拆小步，慢写后禁止追赶补发。
+        long nowNs=System.nanoTime();
+        long elapsed=previousAutoWriteNs==0 || !cmd.automatic ? 200_000_000L : nowNs-previousAutoWriteNs;
+        int rampedRpm = rampStep(lastSentRpm, targetRpm, autoRamp(RPM_RAMP,elapsed));
         if (cmd.automatic) {
             rampedRpm = Math.min(rampedRpm, Math.min(targetRpm, turnLimit(cmd.rpm, cmd.angleDeg, fbNow)));
         }
-        int rampedAngleTenths = rampStep(lastSentAngleTenths, angleTenths, ANGLE_TENTHS_RAMP);
+        int rampedAngleTenths = rampStep(lastSentAngleTenths, angleTenths, autoRamp(ANGLE_TENTHS_RAMP,elapsed));
 
-        writeInt16Periodic(ADDR_SPEED, rampedRpm);
-        writeInt16Periodic(ADDR_ANGLE, rampedAngleTenths);
+        if(cmd.automatic && plcEnabled) writeDrivePair(rampedRpm,rampedAngleTenths);
+        else {
+            writeInt16Periodic(ADDR_SPEED,rampedRpm);
+            writeInt16Periodic(ADDR_ANGLE,rampedAngleTenths);
+        }
 
+        if (cmd.automatic && rampedRpm>0 && (invalidated(cmd) || plcFaultActive.get() || emergencyStopActive.get()
+                || lastStatus.isExternalStop() || obstacleBlocksAutoNav() || (plcEnabled && !Double.isFinite(readSteerFeedbackDeg())))) {
+            forceStop();
+            return;
+        }
         if (cmd.automatic && cmd.mode == DriveMode.STRAIGHT_FORWARD && rampedRpm > 0) resetReverseTracker();
+        previousAutoWriteNs = cmd.automatic ? nowNs : 0;
         lastSentRpm         = rampedRpm;
         lastSentAngleTenths = rampedAngleTenths;
 
@@ -2364,7 +2433,7 @@ public class RobotHardwareService {
         //   所以把 enabled/connected 的实际状态直接写进日志，别再让人对着"实发rpm=12"
         //   一路去查 Nav2/TF/点云（2026-08 为此绕了好几天）。
         String wire = !plcEnabled ? "未写PLC(plc.enabled=false，仅演算)"
-                : (connected.get() ? "已写PLC" : "未写PLC(PLC未连接)");
+                : (connected.get() ? "控制连接 "+PlcNetworkChannel.description(s7PLC) : "未写PLC(PLC未连接)");
 
         log.info("[PLC控制] 动作={} | ROS(linear.x={}, angular.z={}) | 目标rpm={} 实发rpm={} | 目标角度={}° 实发角度={}° | {}",
                 driveModeLabel(cmd.mode),
@@ -2470,6 +2539,10 @@ public class RobotHardwareService {
         lastSentAngleTenths = 0;
     }
 
+    static int autoRamp(int original,long elapsedNs) {
+        return (int)(original*Math.max(0L,Math.min(200_000_000L,elapsedNs))/200_000_000L);
+    }
+
     private int rampStep(int current, int target, int maxStep) {
         int diff = target - current;
         if (Math.abs(diff) <= maxStep) return target;
@@ -2490,7 +2563,8 @@ public class RobotHardwareService {
         localizationTrace.plc(startedNs, completedNs, receivedMs, counts, encoderDistanceM(counts),
                 blkWord(feedback, ADDR_FB_ANGLE) / 10.0, currentMode.name(), readSource,
                 blkBit(feedback, ADDR_MODE_STRAIGHT_FB) && !blkBit(feedback, ADDR_MODE_ROTATE_FB)
-                        && !blkBit(feedback, ADDR_MODE_LATERAL_FB));
+                        && !blkBit(feedback, ADDR_MODE_LATERAL_FB),
+                blkBit(feedback, ADDR_WALKING), blkWord(feedback, ADDR_FB_SPEED), blkWord(feedback, ADDR_FB_MOTOR_RPM));
     }
 
     private void statusReadTick() {
@@ -2509,25 +2583,30 @@ public class RobotHardwareService {
                 fb=reader.readByte(ADDR_FB_BLOCK,FB_BLOCK_LEN);
                 if(fb==null || fb.length<FB_BLOCK_LEN) error="shortRead";
             } catch(Exception e) { error=e.getClass().getSimpleName(); throw e; }
-            finally { timing(reader==owner?"control":"feedback","read",ADDR_FB_BLOCK,readStarted,System.nanoTime(),error); }
+            finally { timing(reader==owner?"control":"feedback","read",ADDR_FB_BLOCK,readStarted,System.nanoTime(),error,PlcNetworkChannel.id(reader)); }
             long elapsed=(System.nanoTime()-readStarted)/1_000_000L;
             if(elapsed>=200) log.warn("[PLC] S7 反馈读取耗时 {} ms，独立连接={}",elapsed,reader!=owner);
             if(fb==null || fb.length<FB_BLOCK_LEN) return;
             tracePlcFeedback(fb,readStarted,reader==owner?"status-poll":"feedback-channel");
             long wait=System.nanoTime();
-            synchronized(this) {
+            boolean stop;
+            synchronized(feedbackLock) {
                 monitorTime("applyFeedback",wait);
-                if(connected.get() && owner==s7PLC && (reader==owner || reader==feedbackPLC))
-                    acceptFeedback(fb,sampleStartedMs,readStarted);
+                if(!connected.get() || owner!=s7PLC || (reader!=owner && reader!=feedbackPLC)
+                        || readStarted<=newestFeedbackNs) return;
+                stop=acceptFeedback(fb,sampleStartedMs,readStarted);
             }
+            if(stop) forceStop();
+            PlcStatus current=lastStatus;
+            if(pushService!=null && current.getSampledAtMs()==sampleStartedMs && isPlcWritable())
+                pushService.pushToAll("plc_feedback",current);
         } catch (Exception e) {
             log.warn("[PLC] 反馈读取失败，保留原采样时间：{}",e.getMessage());
         }
     }
 
     private long newestFeedbackNs=Long.MIN_VALUE;
-    private synchronized void acceptFeedback(byte[] fb,long sampleStartedMs,long readStarted) {
-        if(readStarted<=newestFeedbackNs) return;
+    private boolean acceptFeedback(byte[] fb,long sampleStartedMs,long readStarted) {
         newestFeedbackNs=readStarted;
         PlcStatus st = new PlcStatus();
         st.setSampledAtMs(sampleStartedMs);
@@ -2539,7 +2618,7 @@ public class RobotHardwareService {
         st.setFeedbackSpeed(blkWord(fb, ADDR_FB_SPEED));
         st.setFeedbackMotorRpm(blkWord(fb, ADDR_FB_MOTOR_RPM));
         st.setFeedbackAngleDeg(blkWord(fb, ADDR_FB_ANGLE) / 10.0);
-        steeringFeedback = new SteeringFeedback(st.getFeedbackAngleDeg(), readStarted);
+
         st.setBattery(blkWord(fb, ADDR_FB_BATTERY));
 
         long rawPos = blkDword(fb, ADDR_FB_REAR_L_POS);
@@ -2584,17 +2663,13 @@ public class RobotHardwareService {
 
         boolean anyFault = st.isFault() || faultEstop || faultBumper || faultHoming
                 || faultDrive || faultSteer || faultCan;
-        if (anyFault != plcFaultActive.get()) {
-            plcFaultActive.set(anyFault);
-            if (anyFault) {
-                log.warn("⚠ [PLC故障] 检测到故障位, 停止下发 cmd_vel, 请到现场确认并复位");
-                try { forceStop(); } catch (Exception ignored) {}
-            } else {
-                log.info("✅ [PLC故障] 故障位已清除, 恢复 cmd_vel 转发");
-            }
-        }
-
-        lastStatus = st;
+        boolean changed=anyFault!=plcFaultActive.get();
+        if(anyFault) plcFaultActive.set(true);
+        lastStatus=st;
+        steeringFeedback=new SteeringFeedback(st.getFeedbackAngleDeg(),readStarted);
+        if(!anyFault) plcFaultActive.set(false);
+        if(changed) log.warn("[PLC反馈] 故障状态变化 fault={}",anyFault);
+        return changed && anyFault;
     }
 
     // ======================== PLC 连接管理 ========================
@@ -2605,7 +2680,7 @@ public class RobotHardwareService {
             return;
         }
         try {
-            s7PLC = new S7PLC(EPlcType.S200_SMART, plcHost, plcPort, plcRack, plcSlot);
+            s7PLC = new PlcNetworkChannel(plcHost,plcPort,plcRack,plcSlot);
             // ⚠ iot-communication 的 S7PLC 是**懒连接**：构造函数只记下参数，TCP 握手要等第一次读写
             // 才发生。所以构造完立刻 checkConnected() 必然是 false —— PLC 明明是通的也会报连接失败。
             // 这里改用一次真实读当探针：读得到才算连上，顺带把 rack/slot 配错、地址无权限这类问题
@@ -2629,10 +2704,14 @@ public class RobotHardwareService {
     }
 
     private synchronized void disconnectPlc() {
-        connected.set(false);
+        synchronized(feedbackLock) {
+            connected.set(false);
+            steeringFeedback=null;
+            lastStatus=new PlcStatus();
+        }
         closeAuxiliary();
-        steeringFeedback = null;
-        lastStatus = new PlcStatus();
+        lastWrittenValue.clear();
+        lastWrittenMs.clear();
         if (s7PLC == null) return;
         try { s7PLC.close(); } catch (Exception ignored) {}
         s7PLC = null;
@@ -2682,10 +2761,12 @@ public class RobotHardwareService {
             throw new IllegalStateException("急停锁禁止速度写入");
         long started=System.nanoTime();
         String error=null;
-        try { s7PLC.writeInt16(address,(short)value); }
+        S7PLC writer=s7PLC;
+        try { writer.writeInt16(address,(short)value); }
         catch(Exception e) {error=e.getClass().getSimpleName(); throw e;}
         finally {
-            timing("control","writeInt16",address,started,System.nanoTime(),error);
+            timing("control","writeInt16",address,started,System.nanoTime(),error,
+                    error==null ? PlcNetworkChannel.wrote(writer,address) : PlcNetworkChannel.id(writer));
             logSlowWrite(address,started);
         }
         lastWrittenValue.put(address, value);
@@ -2693,7 +2774,7 @@ public class RobotHardwareService {
     }
 
     // ── 周期写入去重 ──────────────────────────────────────────────────────
-    // PLC 走的是 PAD 同一个 WiFi 网关(2026-09-17 现场确认)。自动导航 20ms 一拍把速度、角度各写一遍，
+    // 2026-09-17 曾与 PAD 共用 WiFi 网关，当前连接见 [PLC网络]。自动导航 20ms 一拍把速度、角度各写一遍，
     // 即使数值没变也写 → 每秒 100 次 S7 往返全在无线上跑，WiFi 一忙控制和急停都跟着排队。
     // 周期性下发(ramp、起步打舵、机动续速)改走 writeInt16Periodic：值变了立刻写，没变就每 refresh-ms 保底刷新一次。
     // 急停/停车/模式切换这类一次性写入仍直接调 writeInt16，并且会刷新这里的记录，保证下一拍比较的是真实值。
@@ -2713,13 +2794,42 @@ public class RobotHardwareService {
         }
     }
 
-    private void writeInt16PeriodicLocked(String address, int value) throws Exception {
-        Integer last = lastWrittenValue.get(address);
-        Long lastMs  = lastWrittenMs.get(address);
-        if (writeRefreshMs > 0 && last != null && last == value && lastMs != null
-                && System.currentTimeMillis() - lastMs < writeRefreshMs) {
-            return;
+    private boolean writtenRecently(String address,int value,long now) {
+        Integer last=lastWrittenValue.get(address);
+        Long at=lastWrittenMs.get(address);
+        return writeRefreshMs>0 && last!=null && last==value && at!=null && now>=at && now-at<writeRefreshMs;
+    }
+
+    // Automatic driving only. Mode, direction, stops and manual commands stay independent.
+    private void writeDrivePair(int rpm,int angle) throws Exception {
+        if(!Thread.holdsLock(this) || !isPlcWritable() || s7PLC==null)
+            throw new IllegalStateException("PLC 控制通道不可用");
+        if(rpm<0 || rpm>Short.MAX_VALUE || Math.abs((long)angle)>450)
+            throw new IllegalArgumentException("自动行驶给定越界");
+        long now=System.currentTimeMillis();
+        if(writtenRecently(ADDR_SPEED,rpm,now) && writtenRecently(ADDR_ANGLE,angle,now)) return;
+        if(rpm>0 && (emergencyStopActive.get() || plcFaultActive.get() || lastStatus.isExternalStop()))
+            throw new IllegalStateException("底盘保护禁止速度写入");
+        byte[] values={(byte)(rpm>>>8),(byte)rpm,(byte)(angle>>>8),(byte)angle};
+        long started=System.nanoTime();
+        String error=null;
+        S7PLC writer=s7PLC;
+        try { writer.writeByte(ADDR_SPEED,values); }
+        catch(Exception e) { error=e.getClass().getSimpleName(); throw e; }
+        finally {
+            timing("control","writePair","V1004-V1007",started,System.nanoTime(),error,
+                    error==null ? PlcNetworkChannel.wrote(writer,"V1004-V1007") : PlcNetworkChannel.id(writer));
+            logSlowWrite(ADDR_SPEED,started);
         }
+        long sent=System.currentTimeMillis();
+        lastWrittenValue.put(ADDR_SPEED,rpm);
+        lastWrittenValue.put(ADDR_ANGLE,angle);
+        lastWrittenMs.put(ADDR_SPEED,sent);
+        lastWrittenMs.put(ADDR_ANGLE,sent);
+    }
+
+    private void writeInt16PeriodicLocked(String address, int value) throws Exception {
+        if(writtenRecently(address,value,System.currentTimeMillis())) return;
         writeInt16(address, value);
     }
 
@@ -2742,10 +2852,12 @@ public class RobotHardwareService {
             throw new IllegalStateException("急停锁禁止方向启动");
         long started=System.nanoTime();
         String error=null;
-        try { s7PLC.writeBoolean(address,value); }
+        S7PLC writer=s7PLC;
+        try { writer.writeBoolean(address,value); }
         catch(Exception e) {error=e.getClass().getSimpleName(); throw e;}
         finally {
-            timing("control","writeBit",address,started,System.nanoTime(),error);
+            timing("control","writeBit",address,started,System.nanoTime(),error,
+                    error==null ? PlcNetworkChannel.wrote(writer,address) : PlcNetworkChannel.id(writer));
             logSlowWrite(address,started);
         }
         return true;

@@ -81,7 +81,7 @@ public class FastLioCaptureCheck {
                             if(!"motion-radar".equals(row.path("source").asText())) continue;
                             if("manual".equals(row.path("control").asText())) manual++;
                             if("auto".equals(row.path("control").asText())) auto++;
-                            if(row.path("guardSweepXY").size()!=7 || row.path("footprintXY").size()!=4 ||
+                            if(row.path("guardSweepXY").size()!=7 || row.path("footprintXY").size()!=8 ||
                                     !row.path("radar").path("reverseFrame").asBoolean() || row.path("hitXYZ").size()!=3)
                                 throw new AssertionError("incomplete geometry");
                         }

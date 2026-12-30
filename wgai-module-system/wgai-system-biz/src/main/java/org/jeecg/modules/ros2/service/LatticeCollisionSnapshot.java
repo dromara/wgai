@@ -47,6 +47,11 @@ final class LatticeCollisionSnapshot {
     // Additional veto only. Scan the interior as well as the footprint boundary.
     boolean clear(double[][] poly) { return below(poly,254); }
     boolean known(double[][] poly) { return below(poly,255); }
+    boolean lethalAt(double x,double y) {
+        int i=col(x),j=row(y);
+        return i>=0 && j>=0 && i<width && j<height && (costs[j*width+i]&255)==254;
+    }
+
     private boolean below(double[][] poly,int threshold) {
         int left=width,right=-1,bottom=height,top=-1;
         for(double[] p:poly) {

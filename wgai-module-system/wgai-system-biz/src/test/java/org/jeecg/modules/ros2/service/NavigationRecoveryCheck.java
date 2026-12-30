@@ -77,8 +77,16 @@ public class NavigationRecoveryCheck {
         check(((List<?>)push.navigationSnapshot().get("events")).size()==1,"Canceled snapshot has no old path");maneuver.destroy();
         BridgeStub bridge=new BridgeStub(); NavigationController controller=new NavigationController();
         field(controller,"bridgeService",bridge);field(controller,"pushService",push);field(controller,"mapController",new MapStub());
+        LocalizationTrace trace = new LocalizationTrace();
+        field(controller,"localizationTrace",trace);
         Map<String,Object> state=controller.runtimeState().getResult();check(state.get("mapName").equals("map-running")&&!state.containsKey("pose"),"No AMCL still restores map and state without NPE");
+        check(state.get("localizationTrace") == null, "Refresh before a stop has no downloadable record");
+        long stoppedAt = System.currentTimeMillis();
+        trace.markStop(System.nanoTime() - 6_000_000_000L, stoppedAt, 20L, "定位停车", Collections.emptyMap());
         bridge.hasPose=true;state=controller.runtimeState().getResult();Map<String,Object> pose=(Map<String,Object>)state.get("pose");
+        Map<?,?> traceStatus = (Map<?,?>) state.get("localizationTrace");
+        check(Boolean.TRUE.equals(traceStatus.get("afterWindowElapsed")) && traceStatus.get("stopRequestedEpochMs").equals(stoppedAt)
+                && !traceStatus.containsKey("samples"), "Runtime poll exposes ready metadata only");
         check(((Number)pose.get("x")).doubleValue()==1&&((Number)pose.get("ageMs")).longValue()>=90000,"Stationary old pose available with explicit age");
         check(bridge.controls==0,"No ROS controls on refresh");
         push.clearNavigationSnapshot();check(((List<?>)push.navigationSnapshot().get("events")).isEmpty(),"Map change clears former task snapshots");

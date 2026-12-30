@@ -67,6 +67,8 @@ public class ROS2BridgeService {
     private volatile ParkingPathAction parkingPathAction;
     @org.springframework.beans.factory.annotation.Value("${plc.maneuver.plan-timeout-ms:22000}")
     private long previewTimeoutMs = 22000;
+    @org.springframework.beans.factory.annotation.Value("${plc.maneuver.short-plan-timeout-ms:5000}")
+    private long shortPreviewTimeoutMs = 5000;
     private final Nav2PreviewPlanner previewPlanner = new Nav2PreviewPlanner();
     private final java.util.concurrent.atomic.AtomicBoolean previewBusy = new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -97,28 +99,16 @@ public class ROS2BridgeService {
         return previewBetween(start,goal,Nav2PreviewPlanner.GUIDE);
     }
 
+    long shortPlanTimeoutMs() { return Math.min(previewTimeoutMs,shortPreviewTimeoutMs); }
+
     double[][] previewShortLattice(double[] start,double[] goal,String label) throws IOException {
         WebSocketSession client=session;
         if (!planningPreview() || client==null || !client.isOpen()) throw new IOException("预览连接不可用");
-        double previous=LatticeHealth.planningTime(this);
-        boolean changed=previous>2.5;
-        try {
-            requirePreviewSession(client);
-            if (changed && !LatticeHealth.setPlanningTime(this,2.5))
-                throw new IOException("无法设置短时搜索预算");
-            requirePreviewSession(client);
-            return previewLattice(start,goal,label,Math.min(previewTimeoutMs,3500L));
-        } finally {
-            if (changed && session==client && client.isOpen()) {
-                try {
-                    if (LatticeHealth.planningTime(this)==2.5 && !LatticeHealth.setPlanningTime(this,previous))
-                        log.warn("未能恢复 ManeuverLattice 规划时限 {} 秒",previous);
-                } catch (IOException | RuntimeException e) {
-                    log.warn("恢复 ManeuverLattice 规划时限失败",e);
-                }
-            }
-        }
+        // 只限制本次 ComputePathToPose。临时改共享规划时限，断线时会污染完整回库搜索。
+        requirePreviewSession(client);
+        return previewLattice(start,goal,label,shortPlanTimeoutMs());
     }
+
     Map<String,Object> lastLatticePlan() { return latticeResult; }
 
     double[][] previewLattice(double[] start,double[] goal,String label) throws IOException {
@@ -170,6 +160,11 @@ public class ROS2BridgeService {
     private static final class ParkingPathAction {
         final String id = "parking_path_" + java.util.UUID.randomUUID();
         final CompletableFuture<Integer> result = new CompletableFuture<>();
+        final long sentMs=System.currentTimeMillis();
+        long cancelledMs, terminalMs, acceptedNs;
+        int terminalStatus;
+        JsonObject goalId;
+        boolean ambiguous;
     }
 
     public synchronized CompletableFuture<Integer> followParkingPath(JsonObject args) throws IOException {
@@ -182,7 +177,13 @@ public class ROS2BridgeService {
         message.addProperty("action", "/follow_path");
         message.addProperty("action_type", "nav2_msgs/action/FollowPath");
         message.add("args", args);
-        session.sendMessage(new TextMessage(message.toString()));
+        try {
+            session.sendMessage(new TextMessage(message.toString()));
+        } catch (IOException | RuntimeException failure) {
+            // 发送失败并不证明服务端没有收取消息。
+            cancelParkingPath();
+            throw failure;
+        }
         return action.result;
     }
 
@@ -190,14 +191,122 @@ public class ROS2BridgeService {
         return parkingPathAction != null;
     }
 
-    public void cancelParkingPath() {
-        ParkingPathAction action = parkingPathAction;
-        if (action == null) return;
-        JsonObject message = new JsonObject();
-        message.addProperty("op", "cancel_action_goal");
-        message.addProperty("id", action.id);
-        message.addProperty("action", "/follow_path");
+    public synchronized void cancelParkingPath() {
+        ParkingPathAction action=parkingPathAction;
+        if (action==null) return;
+        sendParkingCancel(action);
+        if (action.cancelledMs!=0) return;
+        action.cancelledMs=System.currentTimeMillis();
+        // 首次取消可能早于服务器接受目标。仅重试同一 rosbridge ID，绝不取消下一段。
+        for (long delay:new long[]{400,1200}) odomWatchdog.schedule(() -> {
+            synchronized (this) {
+                if (parkingPathAction!=action || action.terminalMs!=0) return;
+                sendParkingCancel(action);
+            }
+            cancelMatchedFollowPath(action);
+        },delay,TimeUnit.MILLISECONDS);
+    }
+
+    // 有些 rosbridge 版本收到了取消帧但控制器仍在输出。仅按已关联的 ROS UUID 补取消。
+    // 时间戳必须为零，否则还会取消该时间以前的其他目标。服务响应不作为终态。
+    private void cancelMatchedFollowPath(ParkingPathAction action) {
+        JsonObject info=new JsonObject(),stamp=new JsonObject(),args=new JsonObject();
+        synchronized (this) {
+            if (action!=parkingPathAction || action.cancelledMs==0 || action.terminalMs!=0
+                    || action.ambiguous || action.goalId==null) return;
+            info.add("goal_id",action.goalId);
+        }
+        stamp.addProperty("sec",0);
+        stamp.addProperty("nanosec",0);
+        info.add("stamp",stamp);
+        args.add("goal_info",info);
+        JsonObject reply=callService("/follow_path/_action/cancel_goal","action_msgs/srv/CancelGoal",args,500);
+        log.info("固定轨迹补取消 id={} response={}",action.id,reply);
+    }
+
+    private void sendParkingCancel(ParkingPathAction action) {
+        JsonObject message=new JsonObject();
+        message.addProperty("op","cancel_action_goal");
+        message.addProperty("id",action.id);
+        message.addProperty("action","/follow_path");
         send(message.toString());
+    }
+
+    // rosbridge 的请求 ID 与 ROS 的 UUID 不同。只关联本段发出后唯一的运行中目标。
+    // 仅在取消后补收终态。历史结果、空列表、并发目标、CANCELING 均不得解锁。
+    synchronized void onFollowPathStatus(JsonObject update) {
+        ParkingPathAction action=parkingPathAction;
+        if (action==null || action.ambiguous) return;
+        int terminal=0;
+        boolean running=false;
+        for (com.google.gson.JsonElement entry:update.getAsJsonArray("status_list")) {
+            JsonObject state=entry.getAsJsonObject(), info=state.getAsJsonObject("goal_info");
+            JsonObject stamp=info.getAsJsonObject("stamp"), id=info.getAsJsonObject("goal_id");
+            long acceptedNs=stamp.get("sec").getAsLong()*1000000000L+stamp.get("nanosec").getAsLong();
+            long accepted=acceptedNs/1000000L;
+            int code=state.get("status").getAsInt();
+            if (code>=1 && code<=3) {
+                running=true;
+                if (accepted<action.sentMs || accepted>System.currentTimeMillis()
+                        || !validGoalId(id) || (action.goalId!=null &&
+                        (!action.goalId.equals(id) || acceptedNs!=action.acceptedNs))) {
+                    action.ambiguous=true;
+                    return;
+                }
+                action.goalId=id;
+                action.acceptedNs=acceptedNs;
+            } else if (code>=4 && code<=6 && id!=null && id.equals(action.goalId) && acceptedNs==action.acceptedNs) {
+                terminal=code;
+            }
+        }
+        if (running) action.terminalMs=0;
+        if (terminal!=0 && !running && action.terminalMs==0) {
+            action.terminalStatus=terminal;
+            action.terminalMs=System.currentTimeMillis();
+            // 等待该终态以后的新 PLC 零速。收不到则保留锁，不能用固定超时冒充停稳。
+            for (long delay:new long[]{250,1000,2000,4000}) odomWatchdog.schedule(() ->
+                    finishCancelledPath(action),delay,TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static boolean validGoalId(JsonObject id) {
+        if (id==null || !id.has("uuid")) return false;
+        com.google.gson.JsonElement uuid=id.get("uuid");
+        if (uuid.isJsonArray()) {
+            if (uuid.getAsJsonArray().size()!=16) return false;
+            boolean any=false;
+            for (com.google.gson.JsonElement n:uuid.getAsJsonArray()) {
+                if (!n.isJsonPrimitive() || !n.getAsJsonPrimitive().isNumber()
+                        || !(n.getAsDouble()>=0 && n.getAsDouble()<=255 && n.getAsDouble()==n.getAsInt())) return false;
+                any |= n.getAsInt()!=0;
+            }
+            return any;
+        }
+        if (!uuid.isJsonPrimitive() || !uuid.getAsJsonPrimitive().isString()) return false;
+        try {
+            byte[] bytes=java.util.Base64.getDecoder().decode(uuid.getAsString());
+            return bytes.length==16 && !java.util.Arrays.equals(bytes,new byte[16]);
+        } catch (IllegalArgumentException invalidBase64) {
+            return false;
+        }
+    }
+
+    private synchronized void finishCancelledPath(ParkingPathAction action) {
+        if (action!=parkingPathAction || action.ambiguous || action.cancelledMs==0 || action.terminalMs==0
+                || hardwareService==null || !hardwareService.hasFreshFeedback()) return;
+        RobotHardwareService.PlcStatus fb=hardwareService.readStatus();
+        if (fb.getSampledAtMs()<=action.terminalMs || fb.isWalking() || fb.getFeedbackSpeed()!=0
+                || fb.getFeedbackMotorRpm()!=0 || hardwareService.getLastRpm()!=0
+                || hardwareService.getCurrentMode()!=RobotHardwareService.DriveMode.STOP) return;
+        parkingPathAction=null;
+        // 仅凭状态补收时不宣告成功。ABORTED 必须中止后续动作，不能当作主动暂停后续跑。
+        action.result.complete(action.terminalStatus==6 ? 6 : 5);
+        log.info("已从 FollowPath 终态和新 PLC 零速确认旧轨迹结束 {}",action.id);
+    }
+
+    void recheckParkingStop() {
+        ParkingPathAction old=parkingPathAction;
+        if (old!=null) finishCancelledPath(old);
     }
 
     private synchronized void onParkingPathResult(JsonObject message) {
@@ -205,8 +314,13 @@ public class ROS2BridgeService {
         if (action == null || !message.has("id") || !action.id.equals(message.get("id").getAsString())
                 || !message.has("action") || !"/follow_path".equals(message.get("action").getAsString())) return;
         int status = message.has("status") ? message.get("status").getAsInt() : 0;
+        if (status<4 || status>6) {
+            if (status!=0 || action.goalId!=null || action.cancelledMs!=0
+                    || !message.has("result") || message.get("result").getAsBoolean()) return;
+        }
+        boolean ok=status==4 && message.has("result") && message.get("result").getAsBoolean();
         parkingPathAction = null;
-        action.result.complete(status == 4 && message.has("result") && message.get("result").getAsBoolean() ? 4 : status == 5 ? 5 : 6);
+        action.result.complete(ok ? 4 : status==5 ? 5 : 6);
     }
     private ROS2WebSocketHandler webSocketHandler;
     // ===================== /amcl_pose 订阅缓存 =====================
@@ -560,6 +674,7 @@ public class ROS2BridgeService {
             );
             previewPlanner.setTrace(localizationTrace);
             handler.setPlannerLog(previewPlanner::onPlannerLog);
+            handler.setFollowPathStatus(msg -> { if (activeHandler==handler) onFollowPathStatus(msg); });
             handler.setNavigationWarning(line -> {
                 java.util.function.Consumer<String> listener = navigationWarning;
                 if (listener != null && !planningPreview()) listener.accept(line);
@@ -659,18 +774,20 @@ public class ROS2BridgeService {
         // ④ Nav2 规划路径（路径不显示的原因就是没订阅这个！）
         //    Nav2 把规划路径发布到 /plan，前端需要这个来画路径线
         //    注意：/path 是 fast_lio 轨迹，/plan 才是 Nav2 导航路径
-        subscribe("/plan", "nav_msgs/Path", 500);
+        // 试算和正式路径可能相隔不足 500 ms，单次发布的正式路径不能被节流丢弃。
+        subscribe("/plan", "nav_msgs/Path", 0);
         subscribe("/rosout", "rcl_interfaces/Log", 0);
 
-        // ⑤ 速度监控（只读，用于前端显示当前速度，不用于控制）
-        subscribe("/cmd_vel", "geometry_msgs/Twist", 200);
-        subscribe("/cmd_vel_smoothed", "geometry_msgs/Twist", 200);
+        // 自动控制输入不能被页面的 200ms 节流丢掉，尤其是最后一条零速。
+        subscribe("/cmd_vel", "geometry_msgs/Twist", 0);
+        subscribe("/cmd_vel_smoothed", "geometry_msgs/Twist", 0);
 
         // ⑥ ✅ 【新增】导航动作状态（到达/失败/取消 → 前端弹提示+清路径线）
         //    Nav2 在以下情况推送：
         //      status=4 到达目标 → 前端弹"导航完成"、清除路径线
         //      status=6 导航失败 → 前端弹"导航失败"警告
         // Event stream: throttling can drop CANCELED immediately after CANCELING.
+        subscribe("/follow_path/_action/status", "action_msgs/GoalStatusArray", 0);
         subscribe("/navigate_to_pose/_action/status", "action_msgs/GoalStatusArray", 0);
 
         log.info("✅ 话题订阅完成: /cloud_registered /Odometry /amcl_pose /plan /cmd_vel /navigate_to_pose/_action/status");
@@ -681,7 +798,8 @@ public class ROS2BridgeService {
         json.addProperty("op", "subscribe");
         json.addProperty("topic", topic);
         json.addProperty("type", type);
-        if ("/cloud_registered".equals(topic)) json.addProperty("queue_length", 1);
+        if ("/cloud_registered".equals(topic) || "/cmd_vel".equals(topic) || "/cmd_vel_smoothed".equals(topic))
+            json.addProperty("queue_length", 1);
         json.addProperty("throttle_rate", throttleRate);
         send(json.toString());
         log.info("  已订阅: {} ({}), 节流: {}ms", topic, type, throttleRate);
@@ -689,6 +807,23 @@ public class ROS2BridgeService {
 
     private void subscribe(String topic, String type) {
         subscribe(topic, type, 0);
+    }
+
+    // 停车复核时单独重绑 AMCL，不打断 /plan、动作终态和里程计。
+    void refreshAmclSubscription() {
+        if (!isConnected() || !isNavMode()) return;
+        JsonObject off=new JsonObject();
+        off.addProperty("op","unsubscribe");
+        off.addProperty("topic","/amcl_pose");
+        send(off.toString());
+        subscribe("/amcl_pose","geometry_msgs/PoseWithCovarianceStamped",0);
+    }
+
+    void sendGoalFrame(JsonObject action) {
+        WebSocketSession socket=session;
+        if (socket==null || !socket.isOpen()) throw new IllegalStateException("精停目标发送前连接中断");
+        try { socket.sendMessage(new TextMessage(action.toString())); }
+        catch (IOException e) { throw new IllegalStateException("精停目标未确认发送",e); }
     }
 
     public void send(String message) {
@@ -715,7 +850,7 @@ public class ROS2BridgeService {
 
         // 先 unsubscribe(rosbridge 协议支持)
         for (String topic : new String[]{
-                "/plan", "/amcl_pose", "/navigate_to_pose/_action/status"
+                "/plan", "/amcl_pose", "/navigate_to_pose/_action/status", "/follow_path/_action/status"
         }) {
             JsonObject json = new JsonObject();
             json.addProperty("op", "unsubscribe");
@@ -727,8 +862,10 @@ public class ROS2BridgeService {
         try { Thread.sleep(300); } catch (InterruptedException ignored) {}
 
         // 再 subscribe(此时 Nav2 已起来,DDS discovery 能正确握手)
-        subscribe("/plan",        "nav_msgs/Path", 500);
+        // 试算和正式路径可能相隔不足 500 ms，单次发布的正式路径不能被节流丢弃。
+        subscribe("/plan", "nav_msgs/Path", 0);
         subscribe("/amcl_pose",   "geometry_msgs/PoseWithCovarianceStamped", 0);
+        subscribe("/follow_path/_action/status", "action_msgs/GoalStatusArray", 0);
         subscribe("/navigate_to_pose/_action/status",
                 "action_msgs/GoalStatusArray", 0);
         log.info("✅ Nav2 topic 已重新订阅");
@@ -966,7 +1103,11 @@ public class ROS2BridgeService {
                 future.complete(null);
                 return;
             }
-            if (!bridgeOk) log.warn("[callService] rosbridge result=false id={} msg={}", id, msg);
+            if (!bridgeOk) {
+                log.warn("[callService] rosbridge result=false id={} msg={}", id, msg);
+                future.complete(null);
+                return;
+            }
             JsonObject values = (msg.has("values") && msg.get("values").isJsonObject())
                     ? msg.getAsJsonObject("values") : new JsonObject();
             future.complete(values);

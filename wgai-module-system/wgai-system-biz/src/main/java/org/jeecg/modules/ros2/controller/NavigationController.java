@@ -1,6 +1,7 @@
 package org.jeecg.modules.ros2.controller;
 
 import org.jeecg.modules.ros2.service.NavigationGeometry;
+import org.jeecg.modules.ros2.service.ManeuverService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
@@ -164,21 +165,79 @@ public class NavigationController {
         try {
             Map<String,Object> checked=mapController.recognizeParking(request);
             if (!Boolean.TRUE.equals(checked.get("clear"))) return Result.error("固定倒车段净空不足");
-            ParkingBay bay=(ParkingBay)checked.get("bay");
-            if (!canCheckNavigation() || !mapController.stateLatticeEnabled())
-                checked.put("approachWarning","已识别车位，确认定位及 State Lattice 就绪后请试算回库");
-            else {
-                try { checked.put("approach",maneuverService.previewReturn(bay.accessPose(),checked)); }
-                catch (Exception ex) { checked.put("approachWarning","库外接入试算失败："+ex.getMessage()); }
-            }
+            checked = tryAutomaticEntry(checked);
             if (!request.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新框选");
             return Result.OK(checked);
         } catch (Exception e) { return Result.error("车位识别失败："+e.getMessage()); }
     }
 
+    // 仅自动生成时尝试沿原中线外移，不改停车位、车头方向或手工编排的动作。
+    private Map<String,Object> tryAutomaticEntry(Map<String,Object> checked) {
+        if (!Boolean.TRUE.equals(checked.get("clear"))) return checked;
+        if (!canCheckNavigation() || !mapController.stateLatticeEnabled()) {
+            checked.put("approachWarning","请完成定位并启动 State Lattice 后试算回库");
+            return checked;
+        }
+        ParkingBay initial=(ParkingBay)checked.get("bay");
+        String reason="";
+        for (double extra : new double[]{0, .50, 1.00}) {
+            if (!initial.mapName.equals(mapController.navigationMapName())) throw new IllegalStateException("地图已切换");
+            try {
+                Map<String,Object> candidate=checked;
+                if (extra>0) {
+                    ParkingBay moved=initial.aligned();
+                    moved.staging[0]+=extra*Math.cos(moved.parking[2]);
+                    moved.staging[1]+=extra*Math.sin(moved.parking[2]);
+                    candidate=mapController.checkCustomParking(moved);
+                    if (!Boolean.TRUE.equals(candidate.get("clear"))) continue;
+                }
+                candidate.put("approach",maneuverService.previewParkingEntry(candidate));
+                return candidate;
+            } catch (ManeuverService.ParkingControllerUnavailable ex) {
+                checked.put("approachWarning",ex.getMessage());
+                return checked;
+            } catch (Exception ex) {
+                if (extra==0) reason=ex.getMessage();
+            }
+        }
+        checked.put("approachWarning","原入口与外移候选均未确认可达，请调整接入点。原入口："+reason);
+        return checked;
+    }
+
+    @PostMapping("/parking-route/custom/nearby")
+    public Result<?> nearbyParking(@RequestBody ParkingBay draft) {
+        try {
+            if (!canCheckNavigation()) return Result.error("请先完成导航定位检查");
+            java.util.List<Map<String,Object>> options = mapController.nearbyParking(draft);
+            if (options.isEmpty()) return Result.error("附近 0.50 m 内未找到净空合格的直线入库候选，请重新框选车位");
+            String reason = "";
+            int attempts = 0;
+            for (Map<String,Object> checked : options) {
+                if (!draft.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新试算");
+                if (++attempts > 2) break;
+                ParkingBay bay = (ParkingBay)checked.get("bay");
+                try {
+                    checked.put("approach", maneuverService.previewParkingEntry(checked));
+                } catch (ManeuverService.ParkingControllerUnavailable ex) {
+                    return Result.error(ex.getMessage());
+                } catch (Exception e) {
+                    reason = e.getMessage();
+                    continue;
+                }
+                if (!draft.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新试算");
+                return Result.OK(checked);
+            }
+            return Result.error("候选入库段净空通过，但前 " + Math.min(options.size(),2) + " 个候选未能确认库外接入：" + reason);
+        } catch (Exception e) { return Result.error("推荐车位失败：" + e.getMessage()); }
+    }
+
     @PostMapping("/parking-route/custom/recalculate")
     public Result<?> recalculateParking(@RequestBody ParkingBay draft) {
-        try { return Result.OK(mapController.recalculateParking(draft)); }
+        try {
+            Map<String,Object> checked=tryAutomaticEntry(mapController.recalculateParking(draft));
+            if (!draft.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新试算");
+            return Result.OK(checked);
+        }
         catch (Exception e) { return Result.error("重新计算回库路线失败：" + e.getMessage()); }
     }
 
@@ -206,8 +265,7 @@ public class NavigationController {
             if (!canCheckNavigation()) return Result.error("请先完成导航定位检查");
             Map<String,Object> checked = mapController.checkCustomParking(draft);
             if (Boolean.TRUE.equals(checked.get("clear"))) {
-                ParkingRouteStore.Route route = ParkingRouteStore.customRoute((ParkingBay)checked.get("bay"));
-                checked.put("approach", maneuverService.previewReturn(route.entry(),checked));
+                checked.put("approach", maneuverService.previewParkingEntry(checked));
                 if (!draft.mapName.equals(mapController.navigationMapName())) return Result.error("地图已切换，请重新试算");
             }
             return Result.OK(checked);
@@ -216,7 +274,10 @@ public class NavigationController {
 
     @PostMapping("/parking-route/custom")
     public Result<?> saveCustomParking(@RequestBody ParkingBay draft) {
-        try { return Result.OK("自定义车位已保存", mapController.saveCustomParking(draft)); }
+        try {
+            if (!canCheckNavigation()) return Result.error("保存前请先完成定位并试算回库");
+            return Result.OK("自定义车位已保存", maneuverService.verifyAndSaveParking(draft));
+        }
         catch (Exception e) { return Result.error("保存自定义车位失败：" + e.getMessage()); }
     }
 

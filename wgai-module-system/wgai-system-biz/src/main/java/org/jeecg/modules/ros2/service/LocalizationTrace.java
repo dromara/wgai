@@ -49,9 +49,10 @@ public class LocalizationTrace {
 
     // Independent bounded buffer: high-rate command timings do not evict navigation samples.
     private static final class PlcTiming {
-        final long start,end;
+        final long start,end,connectionId;
         final String channel,operation,address,error;
-        PlcTiming(long start,long end,String channel,String operation,String address,String error) {
+        PlcTiming(long start,long end,String channel,String operation,String address,String error,long connectionId) {
+            this.connectionId=connectionId;
             this.start=start; this.end=end; this.channel=channel;
             this.operation=operation; this.address=address; this.error=error;
         }
@@ -63,11 +64,15 @@ public class LocalizationTrace {
     }
 
     void plcTiming(String channel,String operation,String address,long start,long end,String error) {
+        plcTiming(channel,operation,address,start,end,error,0);
+    }
+
+    void plcTiming(String channel,String operation,String address,long start,long end,String error,long connectionId) {
         NavigationCapture c=navigationCapture;
         if(c==null || end<c.startedNs || end-c.startedNs>NAVIGATION_CAPTURE_NS || end<start) return;
         synchronized(c.plc) {
             if(c!=navigationCapture) return;
-            if(c.plc.size()<60000) c.plc.add(new PlcTiming(start,end,channel,operation,address,error));
+            if(c.plc.size()<60000) c.plc.add(new PlcTiming(start,end,channel,operation,address,error,connectionId));
             else c.plcDropped++;
         }
     }
@@ -85,7 +90,7 @@ public class LocalizationTrace {
             String key=e.channel+"."+e.operation+"."+e.address;
             durations.computeIfAbsent(key,k->new ArrayList<>()).add(ms);
             if(e.error!=null) failures.merge(key,1,Integer::sum);
-            rows.add(new Object[]{elapsedMs(e.start),e.channel,e.operation,e.address,ms,e.error});
+            rows.add(new Object[]{elapsedMs(e.start),e.channel,e.operation,e.address,ms,e.error,e.connectionId==0 ? null : e.connectionId});
         }
         durations.forEach((key,times)->{
             java.util.Collections.sort(times);
@@ -97,8 +102,8 @@ public class LocalizationTrace {
             line.put("maxMs",times.get(n-1));
             stats.put(key,line);
         });
-        report.put("columns",new String[]{"startedMs","channel","operation","addressOrLock","durationMs","error"});
-        report.put("notes","JVM monotonic ms as in receivedMs. lockWait measures Java monitor entry. S7 calls include library queue and transport. Connection flags reflect local socket state. Emergency write return is not physical standstill.");
+        report.put("columns",new String[]{"startedMs","channel","operation","addressOrLock","durationMs","error","connectionId"});
+        report.put("notes","JVM monotonic ms as in receivedMs. lockWait measures Java monitor entry. S7 calls include library queue and transport. Match connectionId with plc-channels. Route lookups estimate egress and do not capture packets. Connection flags reflect local socket state. Emergency write return is not physical standstill.");
         report.put("dropped",c.plcDropped); report.put("summary",stats); report.put("rows",rows);
         return report;
     }
@@ -140,7 +145,8 @@ public class LocalizationTrace {
     }
 
     public void plc(long startedNs, long completedNs, long receivedMs, long counts,
-                    double distanceM, double steerDeg, String mode, String readSource, boolean straightMode) {
+                    double distanceM, double steerDeg, String mode, String readSource, boolean straightMode,
+                    boolean walking, int feedbackSpeed, int feedbackMotorRpm) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("readStartedMs", elapsedMs(startedNs));
         row.put("readDurationMs", (completedNs - startedNs) / 1_000_000.0);
@@ -150,6 +156,9 @@ public class LocalizationTrace {
         row.put("commandedMode", mode);
         row.put("readSource", readSource);
         row.put("straightModeFeedback", straightMode);
+        row.put("walking", walking);
+        row.put("feedbackSpeed", feedbackSpeed);
+        row.put("feedbackMotorRpm", feedbackMotorRpm);
         add("plc", completedNs, receivedMs, row);
     }
 

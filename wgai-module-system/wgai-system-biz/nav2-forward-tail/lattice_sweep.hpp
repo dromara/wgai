@@ -12,16 +12,19 @@ class LatticeSweep
 {
   double res_, front_, rear_, half_, shift_, turn_, reverse_;
   int width_, height_;
+  bool stepped_ = false;
+  double padding_ = 0.;
   std::vector<std::vector<int>> rows_;
 
-  bool clear(double x, double y, double yaw, double low, double high, double extra) const
+  bool box(double x, double y, double yaw, double low, double high,
+    double extra, double xmin, double xmax) const
   {
     const double c = std::cos(yaw), s = std::sin(yaw);
-    const double u = (front_ - rear_) / (2 * res_);
+    const double u = (xmax + xmin) / (2 * res_);
     const double v = (high + low) / (2 * res_);
     x += c * u - s * v;
     y += s * u + c * v;
-    const double a = ((front_ + rear_) * .5 + extra) / res_;
+    const double a = ((xmax - xmin) * .5 + extra) / res_;
     const double b = ((high - low) * .5 + extra) / res_;
     // SAT for an oriented rectangle and closed grid squares, including contact.
     const double dx = std::abs(c)*a + std::abs(s)*b + .50001;
@@ -42,6 +45,14 @@ class LatticeSweep
     return true;
   }
 
+  bool clear(double x, double y, double yaw, double low, double high, double extra) const
+  {
+    if (!stepped_) {return box(x,y,yaw,low,high,extra,-rear_,front_);}
+    const double shoulder = -1.05-padding_;
+    return box(x,y,yaw,low,high,extra,shoulder,front_) &&
+      box(x,y,yaw,low+.65,high-.65,extra,-rear_,shoulder);
+  }
+
 public:
   template<class Map, class Polygon>
   LatticeSweep(const Map & map, const Polygon & footprint, double shift, double turn, double reverse=2.)
@@ -58,6 +69,19 @@ public:
       std::isfinite(front_+rear_+half_+shift+turn+reverse) && shift>=0 && turn>=0 && reverse>=0))
     {
       throw std::runtime_error("ManeuverLattice invalid sweep configuration");
+    }
+    // Match every vertex of the padded base_link polygon before narrowing.
+    // Rectangles and third-party outlines retain their complete bounding box.
+    padding_ = front_-2.95;
+    const double shoulder = -1.05-padding_, tail = .40+padding_;
+    const double expected[8][2] = {
+      {front_,-half_},{front_,half_},{shoulder,half_},{shoulder,tail},
+      {-rear_,tail},{-rear_,-tail},{shoulder,-tail},{shoulder,-half_}};
+    stepped_ = footprint.size()==8 && padding_>=-1e-7 &&
+      std::abs(rear_-2.55-padding_)<1e-6 && std::abs(half_-1.05-padding_)<1e-6;
+    for (size_t i=0; stepped_ && i<8; ++i) {
+      stepped_ = std::abs(footprint[i].x-expected[i][0])<1e-6 &&
+        std::abs(footprint[i].y-expected[i][1])<1e-6;
     }
     // Padded Nav2 footprint already contains global padding.
     turn_=std::max(0.,turn-std::min({front_-2.95,rear_-2.55,half_-1.05}));

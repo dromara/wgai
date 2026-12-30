@@ -66,7 +66,25 @@ public class StateLatticeCheck {
         check(Boolean.TRUE.equals(r.checkTurn(toRadians(90),.15).get("obstructed")),"live turn blocked");
         rotationField(r,"lastCloudMs",System.currentTimeMillis()-1500);
         check(!Boolean.TRUE.equals(r.checkTurn(.05,.15).get("canRotate")),"stale cloud");
-        System.out.println("PASS signed static and live turns, intermediate contact, stale cloud, legacy circle");
+        // Overall coverage is above 90%, but a left turn would move the nose through a blind sector.
+        RotationSafetyService gap=new RotationSafetyService();
+        rotationField(gap,"safetyMarginM",.5);
+        rotationField(gap,"vehicleHeightM",2.3);
+        rotationField(gap,"cloudWindowMs",1000L);
+        rotationField(gap,"minCoverage",.80);
+        raw.clear();
+        for (int i=0;i<360;i++) {
+            if(i>=30 && i<48) continue;
+            double a=toRadians(i+.5);
+            raw.putFloat((float)(8*cos(a))).putFloat((float)(8*sin(a))).putFloat(1);
+        }
+        gap.updateFromCloud(raw.array(),12,342,0,4,8,origin[0],origin[1],0);
+        check(Boolean.TRUE.equals(gap.check().get("canRotate")),"global coverage alone passes");
+        java.util.Map<String,Object> left=gap.checkTurn(toRadians(30),.15);
+        check(Boolean.FALSE.equals(left.get("canRotate")) && Boolean.TRUE.equals(left.get("coverageInsufficient"))
+                && (double)left.get("frontLeftCoverage")<.8,"blind leading corner must veto left turn");
+        check(Boolean.TRUE.equals(gap.checkTurn(toRadians(-30),.15).get("canRotate")),"right turn wraps zero, gap outside sweep");
+        System.out.println("PASS signed static and live turns, blind corner, intermediate contact, stale cloud, legacy circle");
     }
     static void primitives(Path dir) throws Exception {
         String cfg=LatticePrimitives.install(dir,1.61,18,2.5,2,1.3);
@@ -138,14 +156,14 @@ public class StateLatticeCheck {
         for(int i=0;i<4;i++) check(z.segments[i].mode.equals(modes[i]),"mode "+i);
         CornerPlanner planner=new CornerPlanner(.15,.4,.6,.3,3.6,poly->true);
         NarrowPassages.validateSegments(z,.15,1.61,poly->true,planner,false);
-        for (int vertices:new int[]{4,48}) {
+        for (int vertices:new int[]{8,48}) {
             CornerPlanner blocked=new CornerPlanner(.15,.4,.6,.3,3.6,poly->poly.length!=vertices);
             try {
                 NarrowPassages.validateSegments(z,.15,1.61,poly->true,blocked,false);
                 throw new AssertionError("blocked sweep accepted");
             } catch (NarrowPassages.BlockedSweep e) {
-                check(e.segment==(vertices==4?2:3) && e.polygon.length==vertices
-                        && e.action.contains(vertices==4?"横移":"整圆"),"sweep segment diagnostic");
+                check(e.segment==(vertices==8?2:3) && e.polygon.length==vertices
+                        && e.action.contains(vertices==8?"横移":"整圆"),"sweep segment diagnostic");
             }
         }
         NarrowPassageCheck.expectReject(()->NarrowPassages.validateSegments(z,.15,1.61,poly->false,planner,false));
@@ -317,6 +335,8 @@ public class StateLatticeCheck {
         @Override public JsonObject callService(String name,String type,JsonObject request,long timeout) {
             if(name.equals("/global_costmap/get_costmap")) {
                 byte[] cells=new byte[400*400];
+                if (scenario==17 || (scenario==16 && gridPlans==1))
+                    for (int row=198;row<=202;row++) cells[row*400+300]=(byte)254;
                 if(scenario==7 || scenario==11) cells[200*400+102]=(byte)254;
                 return costmap(cells);
             }
@@ -325,6 +345,10 @@ public class StateLatticeCheck {
         int planned, scenario, gridPlans;
         @Override double[][] previewGuide(double[] start,double[] goal) throws java.io.IOException {
             gridPlans++;
+            if (scenario>=13) {
+                if ((scenario<=15 && gridPlans==1) || scenario==14) throw new Nav2PreviewPlanner.GuideUnavailable("No action server available");
+                return previewBetween(start,goal,"guide");
+            }
             if(scenario>=10) throw new Nav2PreviewPlanner.BlockedPose("grid occupancy",
                     scenario==12?goal:start,scenario!=12,true);
             if (scenario==2 || scenario==3 || scenario>=7) throw new Nav2PreviewPlanner.NoRoute("grid blocked");
@@ -334,6 +358,7 @@ public class StateLatticeCheck {
         }
         @Override double[][] previewShortLattice(double[] start,double[] end,String label) throws java.io.IOException {
             planned++;
+            if (scenario>=16) throw new java.io.IOException("local planner unavailable");
             check(gridPlans==1,"guide must precede lattice");
             if(scenario>=7) {
                 if(planned==1 && scenario!=10) throw new Nav2PreviewPlanner.NoRoute("primary blocked");
@@ -395,9 +420,11 @@ public class StateLatticeCheck {
             public long getAgeMs(){return 0;}
             public double getClearanceM(){return 2;}
             public double planningRadiusM(){return 1.61;}
+            long getLastUpdateMs(){return scenario==15 ? 0 : System.currentTimeMillis();}
         };
         configureRadar(live);
         if(scenario>=7) {
+            set(s,"rearCoverageVerified",true);
             java.lang.reflect.Field rpm=RobotHardwareService.class.getDeclaredField("reverseMaxRpm");
             java.lang.reflect.Field distance=RobotHardwareService.class.getDeclaredField("reverseMaxDistanceM");
             rpm.setAccessible(true); distance.setAccessible(true);
@@ -411,6 +438,11 @@ public class StateLatticeCheck {
             if (scenario!=0) {
                 try { NavigationAutoCheck.waitFor(()->b.paths>0 || nav.goals>0 || !s.isRunning()); }
                 catch(AssertionError e) {throw new AssertionError("scenario "+scenario+" planned "+b.planned+" "+push.events,e);}
+                if (scenario>=13) {
+                    check(b.gridPlans==(scenario==15?1:2) && b.paths==0 && nav.goals==(scenario==13 || scenario==16?1:0),
+                            "bounded preflight, no restart on stale frame or repeat failure "+scenario+" "+push.events);
+                    return;
+                }
                 check(b.paths==(scenario==2 || scenario==5 || scenario==8 || scenario==10?1:0) && nav.goals==(scenario==1 || scenario==4 || scenario==6?1:0)
                         && b.planned==(scenario==1 || scenario>=11?0:scenario==9?3:scenario==6 || scenario==8?2:1),"guide scenario "+scenario+" "+push.events);
                 check(b.gridPlans==1,"only one grid preview");
@@ -433,7 +465,7 @@ public class StateLatticeCheck {
     public static void main(String[] args)throws Exception{
         if(args.length==1) primitives(Paths.get(args[0]));
         Path dir=Files.createTempDirectory("agv-lattice");
-        try { primitives(dir);wallRetreat();liveRelease();signedSweeps();combined();for (int i=1;i<=12;i++) saved(dir,i);saved(dir,0); }
+        try { primitives(dir);wallRetreat();liveRelease();signedSweeps();combined();for (int i=1;i<=17;i++) saved(dir,i);saved(dir,0); }
         finally {
             for(String name:new String[]{"test.yaml","test.pgm","test_passages.json","agv_state_lattice.json"})
                 Files.deleteIfExists(dir.resolve(name));

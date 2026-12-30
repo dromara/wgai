@@ -76,6 +76,7 @@ public class ObstacleGuardService {
     // body 在雷达处，+x 向前、+y 向左。车头至底盘前缘 1.90m，底盘长 2.10m，左右齐平。
     // 这是固定几何参考点。转弯曲率仍由等效轴距和舵角计算。
     public static final double CHASSIS_HALF_M = 1.05;
+    public static final double TAIL_HALF_M = 0.40; // 输送机和下料口。未实测扒粮口纵深，底盘前方一律按全宽。
     public static final double CHASSIS_X = FOOTPRINT_FRONT_M - 1.90 - CHASSIS_HALF_M;
     public static final double CHASSIS_Y = (FOOTPRINT_LEFT_M - FOOTPRINT_RIGHT_M) / 2.0;
 
@@ -125,6 +126,8 @@ public class ObstacleGuardService {
     double requestedCurvature(double linear, double angular) {
         return drivingCurvature(steeringCurve.angle(angular / linear, wheelbaseM));
     }
+
+    public static final double SHOULDER_X = CHASSIS_X - CHASSIS_HALF_M;
 
     /** 转向中心(= Nav2 base_link 原点)在 body 系的 x */
     public double getSteerCenterX() { return CHASSIS_X; }
@@ -191,10 +194,16 @@ public class ObstacleGuardService {
     static final class WallRelease {
         final double[] map,odom;
         final double limit;
+        final double edgeStop;
         final java.util.function.BooleanSupplier active;
         final java.util.function.BiPredicate<Double,Double> wall;
         WallRelease(double[] map,double[] odom,double limit,java.util.function.BooleanSupplier active,
                     java.util.function.BiPredicate<Double,Double> wall) {
+            this(map,odom,limit,active,wall,0);
+        }
+        WallRelease(double[] map,double[] odom,double limit,java.util.function.BooleanSupplier active,
+                    java.util.function.BiPredicate<Double,Double> wall,double edgeStop) {
+            this.edgeStop=edgeStop;
             this.map=map.clone();this.odom=odom.clone();this.limit=limit;this.active=active;this.wall=wall;
         }
         boolean aligned(double x,double y,double yaw) {
@@ -285,6 +294,10 @@ public class ObstacleGuardService {
         WallRelease live=requested!=null && reverse && steerAngleDeg==0 &&
                 requested.aligned(poseX,poseY,poseTheta)?requested:null;
         int recedingPoints=0,validPoints=0;
+        boolean edge=live!=null && live.edgeStop>0;
+        int matchedFront=0;
+        boolean unsafeEdge=false;
+        int[] rear=edge?new int[3]:null;
         final boolean forward = !reverse && forwardMotion.getAsBoolean();
         final double range = corridorRangeM, margin = corridorMarginM;
         final double bucket = Math.max(0.01, bucketM);
@@ -332,12 +345,12 @@ public class ObstacleGuardService {
             double by = -dx * sin + dy * cos;
 
             if (bx >= FOOTPRINT_BACK_M && bx <= FOOTPRINT_FRONT_M) {
-                double half = CHASSIS_HALF_M;
+                double half = bx < SHOULDER_X ? TAIL_HALF_M : CHASSIS_HALF_M;
                 double side = Math.abs(by - CHASSIS_Y) - half;
                 if (side >= 0 && side <= SIDE_RANGE_M) {
                     int sb = (int) (side / bucketM);
                     if (sb < sideBuckets) {
-                        if (by > 0) leftHist[sb]++; else rightHist[sb]++;
+                        if (by > CHASSIS_Y) leftHist[sb]++; else rightHist[sb]++;
                     }
                 }
             }
@@ -345,16 +358,42 @@ public class ObstacleGuardService {
             int direction = directionBit(bx, by);
             if (mirror) by = -by;
             double gap = Math.max(by - left, right - by);
-            // Keep the front bumper guard while adding the rear leading edge in reverse.
-            double ahead = reverse && bx <= FOOTPRINT_BACK_M ? FOOTPRINT_BACK_M - bx : bx - FOOTPRINT_FRONT_M;
+            // 后退时窄尾和底盘后沿都是迎障面。两侧凹口不能当作自身回波丢掉。
+            double inset = CHASSIS_HALF_M - TAIL_HALF_M;
+            double sideGap = bx < SHOULDER_X ? gap + inset : gap;
+            double ahead = bx - FOOTPRINT_FRONT_M;
             // Only the verified straight departure can discount a mapped front wall.
             boolean receding=reverse && steerAngleDeg==0 && ahead>.05 && bx>FOOTPRINT_FRONT_M &&
                     (verifiedDeparture || live!=null && gap<=margin && ahead<=straightRange && live.matches(px,py));
+            if(edge && gap<=margin) {
+                // A new point in the stop band must not hide behind a mapped return.
+                double initial=(px-live.odom[0])*Math.cos(live.odom[2])+(py-live.odom[1])*Math.sin(live.odom[2]);
+                double front=initial-FOOTPRINT_FRONT_M;
+                if(bx>=FOOTPRINT_FRONT_M && front<live.edgeStop) {
+                    if(!receding || front<=.05) unsafeEdge=true;
+                    else matchedFront++;
+                } else if(bx<=FOOTPRINT_BACK_M) {
+                    double behind=FOOTPRINT_BACK_M-initial;
+                    if(behind<=live.limit+live.edgeStop) unsafeEdge=true;
+                    else if(gap<=0 && behind<=range) rear[by<CHASSIS_Y-.35?0:by>CHASSIS_Y+.35?2:1]++;
+                }
+            }
             if(receding) recedingPoints++;
             boolean bumper = !receding && ahead >= 0 && ahead <= straightRange;
-            // 车身内部回波不作为新障碍。车头边界及车体外的近距离点仍检查。
-            if (gap < 0 && bx < FOOTPRINT_FRONT_M && bx > FOOTPRINT_BACK_M) continue;
+            if (bx < FOOTPRINT_FRONT_M && bx > FOOTPRINT_BACK_M &&
+                    (gap + inset < 0 || (bx > SHOULDER_X && gap < 0))) continue;
             double hit = bumper && gap <= 0 ? ahead : Double.POSITIVE_INFINITY;
+            double extra = bumper && gap <= margin ? ahead : Double.POSITIVE_INFINITY;
+            if (reverse && bx <= SHOULDER_X) {
+                double shoulder = SHOULDER_X - bx;
+                double tail = FOOTPRINT_BACK_M - bx;
+                if (gap<=0 && shoulder<=straightRange) hit=shoulder;
+                if (gap<=margin && shoulder<=straightRange) extra=shoulder;
+                if (tail>=0 && tail<=straightRange) {
+                    if (gap+inset<=0) hit=tail;
+                    if (gap+inset<=margin) extra=tail;
+                }
+            }
             if (turnR != Double.MAX_VALUE) {
                 hit = Math.min(hit, arcTravelToHit(bx, by, cy, turnR, left, right, reverse, false));
             }
@@ -365,10 +404,9 @@ public class ObstacleGuardService {
             // 只有原本在车身侧边外的点有资格作为平行墙。实车碰撞档始终保留。
             WallProfile wall = by > left ? leftWall : rightWall;
             int cell = gap > 0 && gap <= margin ? wall.observe(reverse ? FOOTPRINT_FRONT_M + FOOTPRINT_BACK_M - bx : bx, gap) : -1;
-            double extra = bumper && gap <= margin ? ahead : Double.POSITIVE_INFINITY;
             if (turnR != Double.MAX_VALUE) {
                 extra = Math.min(extra, arcTravelToHit(bx, by, cy, turnR, left + margin, right - margin,
-                        reverse, gap > 0 && gap <= margin && (reverse
+                        reverse, sideGap > 0 && sideGap <= margin && (reverse
                                 ? bx <= FOOTPRINT_FRONT_M && bx > CHASSIS_X
                                 : forward && bx >= FOOTPRINT_BACK_M && bx < CHASSIS_X)));
             }
@@ -402,6 +440,7 @@ public class ObstacleGuardService {
         lastRightClearM = firstHit(rightHist);
 
         if(requested!=null && (live==null || release!=requested || !live.active.getAsBoolean()
+                || (edge && (unsafeEdge || matchedFront<minimum || rear[0]<minimum || rear[1]<minimum || rear[2]<minimum))
                 || validPoints<minimum || (long)pointStep*totalPoints>raw.length)) {
             clearance=0;
             live=null;
@@ -500,8 +539,16 @@ public class ObstacleGuardService {
      * 取最先遇到的交点。只取 X 正向的交点会漏掉转弯时车尾向外扫到的点。 */
     private static double arcTravelToHit(double x, double y, double cy, double radius,
                                          double left, double right, boolean reverse, boolean leavingTrailingMargin) {
+        double inset = CHASSIS_HALF_M - TAIL_HALF_M;
+        // 雷达纵向坐标已经相对传感器。只镜像 Y，宽段和尾段分别求最早接触。
+        return Math.min(arcBox(x,y,cy,radius,FOOTPRINT_FRONT_M,SHOULDER_X,left,right,reverse,leavingTrailingMargin),
+                arcBox(x,y,cy,radius,SHOULDER_X,FOOTPRINT_BACK_M,left-inset,right+inset,reverse,leavingTrailingMargin));
+    }
+
+    private static double arcBox(double x,double y,double cy,double radius,double xmax,double xmin,
+                                 double left,double right,boolean reverse,boolean leavingTrailingMargin) {
         double px = x - CHASSIS_X, py = y - cy;
-        double front = FOOTPRINT_FRONT_M - CHASSIS_X, rear = FOOTPRINT_BACK_M - CHASSIS_X;
+        double front = xmax - CHASSIS_X, rear = xmin - CHASSIS_X;
         double top = left - cy, bottom = right - cy;
         double rr = px * px + py * py;
         double closest = Math.max(0, Math.max(bottom, -top));

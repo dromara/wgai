@@ -146,6 +146,25 @@ public final class Nav2PreviewCheck {
         } catch (Nav2PreviewPlanner.NoRoute expected) {
             check(frames.size()==1,"never repeat guide");
         }
+        frames.clear();
+        WebSocketSession missingServer = (WebSocketSession) Proxy.newProxyInstance(
+                Nav2PreviewCheck.class.getClassLoader(),new Class<?>[]{WebSocketSession.class},
+                (proxy,method,params)->{
+                    if ("isOpen".equals(method.getName())) return true;
+                    JsonObject f=new JsonParser().parse(((TextMessage)params[0]).getPayload()).getAsJsonObject();
+                    frames.add(f);
+                    f.addProperty("status",0);
+                    f.addProperty("result",false);
+                    f.addProperty("values","No action server available");
+                    planner.accept(f);
+                    return null;
+                });
+        try {
+            planner.compute(missingServer,bay.staging,goal,Nav2PreviewPlanner.GUIDE,1000);
+            throw new AssertionError("absent server accepted");
+        } catch (Nav2PreviewPlanner.GuideUnavailable expected) {
+            check(frames.size()==1,"only mission may authorize a fresh preview");
+        }
         final double[] seconds={18};
         List<Double> writes=new ArrayList<>();
         ROS2BridgeService limited=new ROS2BridgeService(){
@@ -165,7 +184,7 @@ public final class Nav2PreviewCheck {
         WebSocketSession reject=(WebSocketSession)Proxy.newProxyInstance(Nav2PreviewCheck.class.getClassLoader(),
                 new Class<?>[]{WebSocketSession.class},(proxy,method,params)->{
                     if ("isOpen".equals(method.getName())) return true;
-                    check(seconds[0]<=2.5,"search budget");
+                    check(writes.isEmpty(),"preview never changes the shared search budget");
                     throw new IOException("test rejection");
                 });
         session.set(limited,reject);
@@ -175,9 +194,9 @@ public final class Nav2PreviewCheck {
                 limited.previewShortLattice(bay.staging,goal,"test");
                 throw new AssertionError("unexpected success");
             } catch (IOException expected) {
-                check(seconds[0]==initial && writes.equals(Arrays.asList(2.5,18.0)),"restore or retain shorter timeout");
+                check(seconds[0]==initial && writes.isEmpty(),"preserve planner timeout");
             }
         }
-        System.out.println("PASS Nav2 preview, single guide, short search time restoration and release");
+        System.out.println("PASS Nav2 preview, single guide, short search isolation and release");
     }
 }

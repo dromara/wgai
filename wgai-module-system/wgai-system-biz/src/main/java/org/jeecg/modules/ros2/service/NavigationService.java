@@ -111,6 +111,10 @@ public class NavigationService {
      *      若 TF 无效,Nav2 会立即返回 NO_PATH。
      */
     public void sendNavigationGoal(Double x, Double y, Double theta) {
+        sendNavigationGoal(x,y,theta,false);
+    }
+
+    void sendNavigationGoal(Double x, Double y, Double theta, boolean precise) {
         if (!advertised) advertiseTopics();
 
         // 机动服务内部统一传雷达(body 原点)停车位置，而 Nav2 的 robot_base_frame 是 base_link(底盘中心，
@@ -124,7 +128,19 @@ public class NavigationService {
         msg.add("header", buildHeader("map"));
         msg.add("pose",   buildPose(gx, gy, theta));
 
-        ros2Bridge.publish("/goal_pose", "geometry_msgs/PoseStamped", msg);
+        if (precise) {
+            // /goal_pose 不能选树。只给此次单目标指定精停树。
+            JsonObject args = new JsonObject();
+            args.add("pose", msg);
+            args.addProperty("behavior_tree", org.jeecg.modules.ros2.controller.MapController.PRECISE_TREE);
+            JsonObject action = new JsonObject();
+            action.addProperty("op","send_action_goal");
+            action.addProperty("action","/navigate_to_pose");
+            action.addProperty("action_type","nav2_msgs/action/NavigateToPose");
+            action.addProperty("id","precise_"+java.util.UUID.randomUUID());
+            action.add("args",args);
+            ros2Bridge.sendGoalFrame(action);
+        } else ros2Bridge.publish("/goal_pose", "geometry_msgs/PoseStamped", msg);
         log.info("导航目标已发送: 雷达点 ({}, {}) → base_link ({}, {}), theta={}°",
                 String.format("%.2f", x), String.format("%.2f", y),
                 String.format("%.2f", gx), String.format("%.2f", gy), Math.toDegrees(theta));

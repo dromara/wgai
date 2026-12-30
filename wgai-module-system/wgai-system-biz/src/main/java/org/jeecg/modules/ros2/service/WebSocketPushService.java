@@ -37,6 +37,37 @@ public class WebSocketPushService {
     @Autowired
     private WebSocket webSocket;
 
+    // BasicRemote.sendText can block even after tryLock succeeds. Keep a single
+    // pending snapshot per telemetry type, off both PLC and ROS callback threads.
+    private final java.util.concurrent.ConcurrentMap<String,JSONObject> latest =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile java.util.concurrent.ScheduledExecutorService telemetry;
+
+    @javax.annotation.PostConstruct
+    void startTelemetry() {
+        telemetry=java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r->{
+            Thread thread=new Thread(r,"agv-display");
+            thread.setDaemon(true);
+            return thread;
+        });
+        telemetry.scheduleWithFixedDelay(this::flushTelemetry,0,40,java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    @javax.annotation.PreDestroy
+    void stopTelemetry() {
+        if(telemetry!=null) telemetry.shutdownNow();
+        latest.clear();
+    }
+
+    private void flushTelemetry() {
+        for(String type:latest.keySet()) {
+            JSONObject message=latest.remove(type);
+            if(message==null || System.currentTimeMillis()-message.getLongValue("timestamp")>500) continue;
+            try { webSocket.pushMessage(message.toJSONString()); }
+            catch(RuntimeException e) { log.warn("实时状态推送失败 {}",type,e); }
+        }
+    }
+
     // 有界的当前状态缓存：供新页面/重连补回推送；不缓存点云、控制指令或个人通知。
     private final String runtimeId = java.util.UUID.randomUUID().toString();
     private long runtimeRevision;
@@ -264,6 +295,11 @@ public class WebSocketPushService {
             message.put("type",      type);
             message.put("data",      data);
             message.put("timestamp", System.currentTimeMillis());
+            if(telemetry!=null && ("robot_pose".equals(type) || "plc_feedback".equals(type)
+                    || "plc_control".equals(type) || "cmd_vel_update".equals(type))) {
+                latest.put(type,message);
+                return;
+            }
             remember(message);
             webSocket.pushMessage(message.toJSONString());          // ① 高频广播
         } catch (Exception e) {

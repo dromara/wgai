@@ -45,6 +45,21 @@ def check_file(path):
     return md['turning_radius']
 
 
+def check_footprint(name, raw):
+    # base_link is the steering centre. Compare every vertex, including the two shoulders.
+    expected = [[2.95,-1.05],[2.95,1.05],[-1.05,1.05],[-1.05,.40],
+                [-2.55,.40],[-2.55,-.40],[-1.05,-.40],[-1.05,-1.05]]
+    try:
+        points = ast.literal_eval(raw)
+        ok = len(points) == len(expected) and all(len(p) == 2 and
+            all(math.isclose(x, y, rel_tol=0, abs_tol=1e-6) for x,y in zip(p,q))
+            for p,q in zip(points,expected))
+    except (SyntaxError,ValueError,TypeError):
+        ok = False
+    require(ok, name+' needs the 8-point base_link footprint (front width 2.10 m, tail 0.80 m)')
+    return points
+
+
 def live(args):
     import rclpy
     from rcl_interfaces.srv import GetParameters
@@ -61,7 +76,10 @@ def live(args):
     def params(name, names):
         client = node.create_client(GetParameters, name + '/get_parameters')
         require(client.wait_for_service(timeout_sec=8), name + ' unavailable')
-        return wait(client.call_async(GetParameters.Request(names=names))).values
+        result = wait(client.call_async(GetParameters.Request(names=names)))
+        require(result is not None and len(result.values) == len(names),
+                name+' missing parameters: '+', '.join(names))
+        return result.values
 
     try:
         plugins, plugin, file, reverse, smooth, unknown = params('/planner_server',
@@ -82,12 +100,24 @@ def live(args):
         require(math.isclose(connector.double_value,.75*radius,rel_tol=1e-5)
                 and math.isclose(spin.double_value,radius*math.tau/128/.05,rel_tol=1e-5),
                 'stale lattice parameters, reload map and restart Nav2')
-        res, body, pad = params('/global_costmap/global_costmap',
-                                ['resolution', 'footprint', 'footprint_padding'])
-        require(abs(res.double_value - .05) < 1e-7, 'global resolution')
-        corners = ast.literal_eval(body.string_value)
-        require(len(corners) == 4 and pad.type == 3, 'footprint or padding')
-        print('Global footprint (m)', corners, 'padding', pad.double_value)
+        require(budget.type == 3 and math.isclose(budget.double_value, args.planning_time),
+                'planner budget differs from the deployment YAML, reload map and restart Nav2')
+        for name in ('global_costmap','local_costmap'):
+            res, body, pad, clear, frame = params('/'+name+'/'+name,
+                ['resolution','footprint','footprint_padding','obstacle_layer.footprint_clearing_enabled',
+                 'robot_base_frame'])
+            require(name != 'global_costmap' or abs(res.double_value - .05) < 1e-7, 'global resolution')
+            require(frame.string_value == 'base_link' and pad.type == 3 and math.isfinite(pad.double_value) and pad.double_value >= 0,
+                    name+' frame or padding')
+            require(clear.type == 1 and not clear.bool_value, name+' obstacle layer footprint clearing enabled')
+            print(name, check_footprint(name,body.string_value), 'padding', pad.double_value)
+        plugins, = params('/controller_server', ['goal_checker_plugins'])
+        require({'general_goal_checker', 'approach_goal_checker'} <= set(plugins.string_array_value),
+                'precise parking requires both goal checkers, loaded: '+str(list(plugins.string_array_value)))
+        tolerance, = params('/controller_server', ['approach_goal_checker.xy_goal_tolerance'])
+        require(tolerance.type == 3 and 0 < tolerance.double_value <= .08,
+                'precise parking requires approach_goal_checker <= 0.08 m')
+        print('Goal checkers', list(plugins.string_array_value), 'approach tolerance', tolerance.double_value)
         if not args.probe:
             return
         action = ActionClient(node, ComputePathToPose, '/compute_path_to_pose')
@@ -130,6 +160,7 @@ def live(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--file', default='/home/ros/agv_state_lattice.json')
+    parser.add_argument('--planning-time', type=float, default=18.0, help='expected ManeuverLattice duration in YAML (s)')
     parser.add_argument('--live', action='store_true', help='read ROS parameters on the Nav2 host')
     parser.add_argument('--probe', type=float, nargs=6, metavar=('SX', 'SY', 'SYAW', 'GX', 'GY', 'GYAW'),
                         help='idle only, updates /plan. Map base_link, metres and degrees. Implies --live')

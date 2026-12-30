@@ -54,13 +54,32 @@ public final class ParkingRoundTripCheck {
             paths.add(args);
             return future;
         }
+        boolean precisePlugin;
+        boolean collisionEnabled = true;
+        double preciseTolerance = .08;
         @Override public JsonObject callService(String name, String type, JsonObject request, long timeout) {
             JsonObject response = new JsonObject();
             if ("/controller_server/get_parameters".equals(name)) {
+                if (request.getAsJsonArray("names").size() == 1) {
+                    JsonObject plugin = new JsonObject();
+                    JsonArray names = new JsonArray();
+                    names.add("general_goal_checker");
+                    if (precisePlugin) names.add("approach_goal_checker");
+                    String key = request.getAsJsonArray("names").get(0).getAsString();
+                    if ("goal_checker_plugins".equals(key)) plugin.add("string_array_value", names);
+                    else {
+                        check(precisePlugin && "approach_goal_checker.xy_goal_tolerance".equals(key), "read only loaded plugin");
+                        plugin.addProperty("double_value", preciseTolerance);
+                    }
+                    JsonArray list = new JsonArray();
+                    list.add(plugin);
+                    response.add("values", list);
+                    return response;
+                }
                 JsonArray values = new JsonArray();
                 for (int i = 0; i < 2; i++) {
                     JsonObject enabled = new JsonObject();
-                    enabled.addProperty("bool_value", true);
+                    enabled.addProperty("bool_value", i == 0 || collisionEnabled);
                     values.add(enabled);
                 }
                 JsonObject tolerance = new JsonObject();
@@ -151,7 +170,15 @@ public final class ParkingRoundTripCheck {
             set(service, "enabled", true);
             set(service, "timeoutMs", 5000L);
             set(service, "localizationCheckTimeoutMs", 1000L);
+            // This fixture does not start the ROS listener. Simulate a new cloud
+            // in the direction requested by the current fixed segment.
+            Method reverse=ManeuverService.class.getDeclaredMethod("reverseMotion");
+            reverse.setAccessible(true);
             set(service, "guard", new ObstacleGuardService() {
+                @Override boolean isReverseFrame() {
+                    try { return (Boolean)reverse.invoke(service); }
+                    catch(ReflectiveOperationException e) { throw new AssertionError(e); }
+                }
                 @Override public double getLeftClearanceM() { return 3; }
                 @Override public double getRightClearanceM() { return 3; }
                 @Override public long getAgeMs() { return 0; }
@@ -212,7 +239,9 @@ public final class ParkingRoundTripCheck {
             set(f.service,"obstacleWaitS",.2);
             // Simulate fresh unobstructed returns while the hardware double injects a stop.
             RotationSafetyService turns=new RotationSafetyService(){
+                int frames;
                 @Override java.util.Map<String,Object> checkTurn(double radians,double pad) {
+                    if (++frames<=2) return Collections.singletonMap("coverageInsufficient",true);
                     double[] pose=f.bridge.pose,xy=NarrowPassages.center(pose);
                     java.nio.ByteBuffer cloud=java.nio.ByteBuffer.allocate(360*12).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                     for(int i=0;i<360;i++) {
@@ -242,6 +271,10 @@ public final class ParkingRoundTripCheck {
             });
             check(f.bridge.paths.isEmpty() && f.service.isRunning() && f.hardware.direction==0,
                     "rotation must hold before reversing "+f.push.events);
+            synchronized(f.push.events) {
+                check(f.push.events.stream().anyMatch(e->e.getString("message").contains("等待新点云")),
+                        "hold on insufficient coverage before fixed rotation");
+            }
             f.hardware.obstructed=false;
             await(()->!f.bridge.paths.isEmpty() || !f.service.isRunning());
             check(f.bridge.paths.size()==1 && f.hardware.shifts==1 && f.hardware.direction==-1
@@ -262,7 +295,7 @@ public final class ParkingRoundTripCheck {
     }
 
     private static void verifyActionTransport() throws Exception {
-        List<JsonObject> frames = new ArrayList<>();
+        List<JsonObject> frames = new java.util.concurrent.CopyOnWriteArrayList<>();
         org.springframework.web.socket.WebSocketSession socket =
                 (org.springframework.web.socket.WebSocketSession) Proxy.newProxyInstance(
                         ParkingRoundTripCheck.class.getClassLoader(),
@@ -298,10 +331,146 @@ public final class ParkingRoundTripCheck {
         response.addProperty("id", id);
         bridge.onServiceResponse(response);
         check(future.get(1, TimeUnit.SECONDS) == 4 && !bridge.hasOutstandingParkingPath(), "Match the active action result");
+
+        // Lost rosbridge result: correlate the ROS status with the running goal, then wait for new zero feedback.
+        RobotHardwareService.PlcStatus fb=new RobotHardwareService.PlcStatus();
+        MapAndLocalizationCheck.set(bridge,"hardwareService",new RobotHardwareService(){
+            @Override public boolean hasFreshFeedback(){return true;}
+            @Override public PlcStatus readStatus(){return fb;}
+        });
+        CompletableFuture<Integer> old=bridge.followParkingPath(new JsonObject());
+        long now=System.currentTimeMillis();
+        JsonObject msg=new com.google.gson.JsonParser().parse("{'status_list':[{'status':2,'goal_info':{'stamp':{'sec':"
+                +now/1000+",'nanosec':"+now%1000*1000000+"},'goal_id':{'uuid':[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}}}]}").getAsJsonObject();
+        bridge.onFollowPathStatus(msg);
+        bridge.cancelParkingPath();
+        JsonObject state=msg.getAsJsonArray("status_list").get(0).getAsJsonObject();
+        state.addProperty("status",3);
+        bridge.onFollowPathStatus(msg);
+        bridge.recheckParkingStop();
+        check(!old.isDone(),"CANCELING is not a terminal status");
+        await(()->frames.stream().anyMatch(m -> m.has("service") &&
+                "/follow_path/_action/cancel_goal".equals(m.get("service").getAsString())));
+        JsonObject cancel=frames.stream().filter(m->m.has("service")).findFirst().get();
+        JsonObject info=cancel.getAsJsonObject("args").getAsJsonObject("goal_info");
+        check(info.get("goal_id").equals(state.getAsJsonObject("goal_info").get("goal_id"))
+                && info.getAsJsonObject("stamp").get("sec").getAsInt()==0
+                && !old.isDone(),"target only the current UUID and wait for terminal status");
+        state.addProperty("status",5);
+        bridge.onFollowPathStatus(msg);
+        bridge.recheckParkingStop();
+        check(!old.isDone(),"old zero feedback must not unlock");
+        Thread.sleep(5);
+        fb.setSampledAtMs(System.currentTimeMillis());
+        fb.setWalking(true);
+        bridge.recheckParkingStop();
+        check(!old.isDone(),"walking must not unlock");
+        fb.setWalking(false);
+        bridge.recheckParkingStop();
+        check(old.get(1,TimeUnit.SECONDS)==5 && !bridge.hasOutstandingParkingPath(),"terminal plus fresh stop unlocks");
+        CompletableFuture<Integer> next=bridge.followParkingPath(new JsonObject());
+        bridge.onFollowPathStatus(msg);
+        bridge.onServiceResponse(response);
+        check(!next.isDone(),"late old result cannot release next action");
+        JsonObject goalInfo=state.getAsJsonObject("goal_info");
+        JsonObject stamp=goalInfo.getAsJsonObject("stamp");
+        now=System.currentTimeMillis();
+        stamp.addProperty("sec",now/1000);
+        stamp.addProperty("nanosec",now%1000*1000000);
+        goalInfo.add("goal_id",new com.google.gson.JsonParser().parse(
+                "{'uuid':[2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"));
+        state.addProperty("status",2);
+        bridge.onFollowPathStatus(msg);
+        bridge.cancelParkingPath();
+        state.addProperty("status",6);
+        stamp.addProperty("nanosec",now%1000*1000000+1);
+        bridge.onFollowPathStatus(msg);
+        Thread.sleep(5);
+        fb.setSampledAtMs(System.currentTimeMillis());
+        bridge.recheckParkingStop();
+        check(!next.isDone(),"different acceptance stamp must not unlock");
+        stamp.addProperty("nanosec",now%1000*1000000);
+        bridge.onFollowPathStatus(msg);
+        Thread.sleep(5);
+        fb.setSampledAtMs(System.currentTimeMillis());
+        bridge.recheckParkingStop();
+        check(next.get(1,TimeUnit.SECONDS)==6,"controller abort must not resume as a normal pause");
+    }
+
+    private static void preciseAction() throws Exception {
+        NavigationService nav=new NavigationService();
+        List<JsonObject> sent=new ArrayList<>();
+        ROS2BridgeService link=new ROS2BridgeService(){
+            @Override void sendGoalFrame(JsonObject goal){sent.add(goal);}
+        };
+        MapAndLocalizationCheck.set(nav,"advertised",true);
+        MapAndLocalizationCheck.set(nav,"obstacleGuardService",new ObstacleGuardService());
+        MapAndLocalizationCheck.set(nav,"ros2Bridge",link);
+        nav.sendNavigationGoal(2.45,-.15,0.,true);
+        JsonObject action=sent.get(0), args=action.getAsJsonObject("args");
+        JsonObject pos=args.getAsJsonObject("pose").getAsJsonObject("pose").getAsJsonObject("position");
+        check(sent.size()==1 && "/navigate_to_pose".equals(action.get("action").getAsString())
+                && args.get("behavior_tree").getAsString().endsWith("/navigate_to_pose_precise.xml")
+                && Math.hypot(pos.get("x").getAsDouble(),pos.get("y").getAsDouble())<1e-6,
+                "precise action uses chassis center exactly once");
     }
 
     public static void main(String[] args) throws Exception {
+        preciseAction();
         verifyActionTransport();
+        try (Fixture f = new Fixture()) {
+            Class<?> type = Class.forName(ManeuverService.class.getName() + "$Mission");
+            java.lang.reflect.Constructor<?> ctor = type.getDeclaredConstructor(long.class, double.class,
+                    double.class, double.class, double.class, boolean.class);
+            ctor.setAccessible(true);
+            Object mission = ctor.newInstance(1L, 0., 0., 0., 0., true);
+            java.lang.reflect.Method verify = ManeuverService.class.getDeclaredMethod("checkParkingController", type);
+            verify.setAccessible(true);
+            java.lang.reflect.Field flag = type.getDeclaredField("approachChecker");
+            flag.setAccessible(true);
+            set(f.service,"mapController",new NavigationRuntimeCheck.Map() {
+                @Override public boolean stateLatticeEnabled(){return true;}
+            });
+            Method preview = ManeuverService.class.getDeclaredMethod("checkPreviewController");
+            preview.setAccessible(true);
+            preview.invoke(f.service);
+            verify.invoke(f.service, mission);
+            check(!flag.getBoolean(mission), "general checker only");
+            Method precision=ManeuverService.class.getDeclaredMethod("requirePreciseController",type);
+            precision.setAccessible(true);
+            for(double value:new double[]{0,.09,.08}) {
+                f.bridge.precisePlugin=value>0;
+                f.bridge.preciseTolerance=value;
+                try {
+                    precision.invoke(f.service,mission);
+                    check(value==.08,"missing or loose checker accepted");
+                } catch(java.lang.reflect.InvocationTargetException rejected) {
+                    check(value!=.08 && rejected.getCause().getMessage().contains("approach_goal_checker"),"precision preflight");
+                }
+            }
+            f.bridge.precisePlugin = true;
+            preview.invoke(f.service);
+            verify.invoke(f.service, mission);
+            check(flag.getBoolean(mission), "loaded precise checker");
+            for (String key : new String[]{"approach_goal_checker", "use_collision_detection"}) {
+                f.bridge.preciseTolerance = .15;
+                f.bridge.collisionEnabled = !key.equals("use_collision_detection");
+                try {
+                    preview.invoke(f.service);
+                    throw new AssertionError("unsafe preview accepted");
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    check(e.getCause() instanceof ManeuverService.ParkingControllerUnavailable &&
+                            e.getCause().getMessage().contains(key) && f.bridge.paths.isEmpty() && f.nav.goals==0,
+                            "preview detects controller fault without driving");
+                }
+                try {
+                    verify.invoke(f.service, mission);
+                    throw new AssertionError("unsafe controller accepted");
+                } catch (java.lang.reflect.InvocationTargetException refused) {
+                    check(refused.getCause().getMessage().contains(key), "precise rejection: " + key);
+                }
+            }
+        }
         double[][] curve = new double[4][];
         for (int i=0; i<4; i++) {
             double a = i*0.15;

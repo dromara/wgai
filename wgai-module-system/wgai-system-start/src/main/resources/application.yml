@@ -215,6 +215,10 @@ plc:
     # Nav2 失败后，较近一侧净空 < corridor-tight-m 时平移摆中(最多 corridor-shift-max-m)再重发一次
     # 发目标后这么久没出路径就判定规划失败 → 取消 Nav2、诊断、侧移重试。要大于 Smac max_planning_time(18s)
     plan-timeout-ms: 22000
+    # 局部机动或倒车接续试算只限制本次 Action 等待，不改全局规划时间。
+    short-plan-timeout-ms: 5000
+    # 自动脱困前必须确认后方实时感知覆盖及急停、防撞联锁，前置雷达有盲区时保持关闭。
+    rear-coverage-verified: true
     corridor-shift: true
     corridor-tight-m: 0.4
     corridor-shift-max-m: 0.6

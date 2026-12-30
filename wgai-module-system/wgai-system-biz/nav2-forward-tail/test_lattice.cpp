@@ -39,5 +39,17 @@ int main()
   map.data[148*200+148]=254;
   wgai::LatticeSweep arc(map,fp,.30,.50);
   assert(!arc.valid(100,100,0,0,0,90*deg));
+  std::vector<Point> stepped{{3.1,-1.2},{3.1,1.2},{-1.2,1.2},{-1.2,.55},
+    {-2.7,.55},{-2.7,-.55},{-1.2,-.55},{-1.2,-1.2}};
+  map.data.assign(40000,0);
+  map.data[120*200+56]=254;
+  wgai::LatticeSweep oldBody(map,fp,.30,.50), narrow(map,stepped,.30,.50);
+  assert(!oldBody.valid(100,100,0,0,-.2,0));
+  assert(narrow.valid(100,100,0,0,-.2,0));
+  assert(!narrow.valid(100,100,0,0,.2,0));
+  map.data[115*200+56]=255;
+  assert(!wgai::LatticeSweep(map,stepped,.30,.50).valid(100,100,0,0,0,3*deg));
+  stepped[3].y=.8;
+  assert(!wgai::LatticeSweep(map,stepped,.30,.50).valid(100,100,0,0,-.2,0));
   std::cout<<"PASS signed turn, intermediate collision, wrap, lateral margin, unknown, boundary\n";
 }

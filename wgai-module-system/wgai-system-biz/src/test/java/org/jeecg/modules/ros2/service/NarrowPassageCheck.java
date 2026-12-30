@@ -61,6 +61,9 @@ public class NarrowPassageCheck {
         }
         @Override public void cancelParkingPath(){cancel=true;if(completion!=null)completion.complete(5);}
         @Override public JsonObject callService(String name,String type,JsonObject request,long timeout){
+            if (request.has("names") && request.getAsJsonArray("names").size() == 1
+                    && "goal_checker_plugins".equals(request.getAsJsonArray("names").get(0).getAsString()))
+                return new JsonParser().parse("{\"values\":[{\"string_array_value\":[\"general_goal_checker\"]}]}").getAsJsonObject();
             return new JsonParser().parse("{\"values\":[{\"bool_value\":true},{\"bool_value\":true},{\"double_value\":0.3}]}").getAsJsonObject();
         }
     }

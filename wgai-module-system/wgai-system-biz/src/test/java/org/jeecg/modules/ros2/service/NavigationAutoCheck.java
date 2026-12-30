@@ -66,6 +66,66 @@ public class NavigationAutoCheck {
         check((MapAndLocalizationCheck.get(c,"initialPoseMismatchMessage")==null)==(recover&&!moving),"mismatch gate");
     }
 
+    // Exercise the non-lattice path, including the callback run immediately before each PLC write.
+    static void partialTurn(boolean interrupt,boolean overshoot) throws Exception {
+        double[] yaw={0};
+        int[] steps={0}, restores={0};
+        Bridge b=new Bridge() {
+            @Override public double[] getOdomPose(long age){return new double[]{0,0,yaw[0]};}
+        };
+        Hardware hw=new Hardware() {
+            @Override public void beginManeuver() {}
+            @Override boolean stopAndRestoreManeuver(){restores[0]++;return true;}
+            @Override void maneuverDrive(ManeuverKind kind,int dir,int rpm,Runnable guard){
+                guard.run();
+                check(kind==ManeuverKind.ROTATE && dir==-1,"right rotation only");
+                steps[0]++;
+                yaw[0]-=Math.toRadians(overshoot?13:5);
+            }
+        };
+        Map map=new Map() {
+            @Override public boolean knownFreeSweep(double[][] poly){return !staticMapPolygonHasOccupied(poly);}
+            @Override public String staticMapBlockedCircle(double x,double y,double radius){
+                throw new AssertionError("partial turn must not require a free full circle");
+            }
+        };
+        map.obstacles.add(new double[]{0,2.45});
+        ManeuverService s=service(b,map,hw,new Nav(),new Push());
+        try {
+            set(s,"yawTolDeg",1d);
+            set(s,"timeoutMs",3000L);
+            set(s,"guard",new ObstacleGuardService(){
+                public long getAgeMs(){return 0;}
+                public double getClearanceM(){return 2;}
+            });
+            set(s,"rotationSafety",new RotationSafetyService(){
+                @Override java.util.Map<String,Object> checkTurn(double radians,double pad) {
+                    NavigationRuntimeCheck.check(Math.abs(Math.toDegrees(radians)+10-5*steps[0])<1e-6,
+                            "each check must use remaining signed angle");
+                    return java.util.Collections.singletonMap("canRotate",!interrupt || steps[0]==0);
+                }
+                @Override public java.util.Map<String,Object> check(){throw new AssertionError("full circle gate");}
+            });
+            Class<?> type=Class.forName(ManeuverService.class.getName()+"$Mission");
+            java.lang.reflect.Constructor<?> constructor=type.getDeclaredConstructor(long.class,double.class,
+                    double.class,double.class,double.class,boolean.class);
+            constructor.setAccessible(true);
+            Object mission=constructor.newInstance(1L,0.,0.,0.,0.,true);
+            set(s,"mission",mission);
+            Method rotate=ManeuverService.class.getDeclaredMethod("rotate",type,double[].class,double.class,boolean.class);
+            rotate.setAccessible(true);
+            try {
+                rotate.invoke(s,mission,CornerPlannerCheck.radar(0,0,0),Math.toRadians(-10),false);
+                check(!interrupt && !overshoot,"must stop on new obstacle or overshoot");
+            } catch(java.lang.reflect.InvocationTargetException e) {
+                String message=e.getCause().getMessage();
+                if (!(interrupt && message.contains("旋转中净空检查失败") ||
+                        overshoot && message.contains("旋转超出允许角度"))) throw e;
+            }
+            check(steps[0]==(interrupt || overshoot?1:2) && restores[0]==1,"drive count and restore mode");
+        } finally {s.destroy();}
+    }
+
     static void navigation(boolean abort) throws Exception {
         Bridge b=new Bridge();
         Nav nav=new Nav();
@@ -80,6 +140,24 @@ public class NavigationAutoCheck {
             waitFor(()->nav.goals==1);
             Object mission=get(s,"mission");
             Object leg=MapAndLocalizationCheck.get(mission,"tracking");
+            if (!abort) {
+                int[] samples={0};
+                set(s,"rotationSafety",new RotationSafetyService(){
+                    @Override java.util.Map<String,Object> checkTurn(double radians,double pad) {
+                        NavigationRuntimeCheck.check(Math.abs(radians+.4)<1e-9 && pad==.15,"preview must respect signed requested angle");
+                        ++samples[0];
+                        java.util.Map<String,Object> frame=new java.util.HashMap<>();
+                        frame.put("canRotate",false);
+                        frame.put("coverageInsufficient",true);
+                        frame.put("message","79%");
+                        return frame;
+                    }
+                });
+                Method turn=ManeuverService.class.getDeclaredMethod("rotationAvailable",mission.getClass(),double.class);
+                turn.setAccessible(true);
+                check(!(Boolean)turn.invoke(s,mission,-.4) && samples[0]>1 && nav.goals==1 && s.isRunning(),
+                        "coverage shortage resamples without turning or ending mission");
+            }
             Method stall=leg.getClass().getDeclaredMethod("stalled",double[].class,long.class,double.class,
                     double.class, RobotHardwareService.SteeringFeedback.class);
             stall.setAccessible(true);
@@ -104,9 +182,44 @@ public class NavigationAutoCheck {
             waitFor(()->b.cancels>0);
             terminal.invoke(s,5,System.currentTimeMillis()*1000000L);
             waitFor(()->nav.goals==3);
+            check((int)MapAndLocalizationCheck.get(mission,"firstPlanResends")==1 &&
+                    (int)MapAndLocalizationCheck.get(MapAndLocalizationCheck.get(mission,"tracking"),"retry")==1,
+                    "missing plan must not consume a motion retry");
+            terminal.invoke(s,6,System.currentTimeMillis()*1000000L);
+            waitFor(()->nav.goals==4);
             terminal.invoke(s,6,System.currentTimeMillis()*1000000L);
             waitFor(()->!s.isRunning());
-            check(nav.goals==3,"retry limit");
+            check(nav.goals==4,"motion retry limit");
+        } finally { s.destroy(); }
+    }
+
+    static void firstPlanLimit() throws Exception {
+        Bridge b=new Bridge();
+        Nav nav=new Nav();
+        ManeuverService s=service(b,new Map(),new Hardware(),nav,new Push());
+        set(s,"guard",new ObstacleGuardService(){
+            public long getAgeMs(){return 0;}
+            long getLastUpdateMs(){return System.currentTimeMillis();}
+            public double getClearanceM(){return 2;}
+        });
+        try {
+            s.startMission(8,0,0d,0d,false);
+            waitFor(()->nav.goals==1);
+            Object m=get(s,"mission");
+            Method timeout=ManeuverService.class.getDeclaredMethod("checkPlanTimeout",m.getClass(),long.class);
+            Method terminal=ManeuverService.class.getDeclaredMethod("onNavTerminal",int.class,long.class);
+            timeout.setAccessible(true);
+            terminal.setAccessible(true);
+            for(int n=1;n<=2;n++) {
+                final int count=n;
+                timeout.invoke(s,m,MapAndLocalizationCheck.get(m,"waitingSinceNs"));
+                waitFor(()->b.cancels==count);
+                terminal.invoke(s,5,System.currentTimeMillis()*1000000L);
+                waitFor(()->nav.goals==count+1);
+            }
+            timeout.invoke(s,m,MapAndLocalizationCheck.get(m,"waitingSinceNs"));
+            waitFor(()->!s.isRunning());
+            check(nav.goals==3,"first plan retries are bounded");
         } finally { s.destroy(); }
     }
 
@@ -184,12 +297,17 @@ public class NavigationAutoCheck {
 
     static void departure(boolean reverse) throws Exception {
         Map map = new Map() {
+            @Override public java.util.List<double[]> staticMapOccupiedPoints(double[][] poly,int max) {
+                if (poly.length==8 && Math.abs(poly[0][0])<2) return new java.util.ArrayList<>(obstacles);
+                return super.staticMapOccupiedPoints(poly,max);
+            }
             @Override public double predictedWallDistance(double[] pose, double k, double distance, boolean tapered) {
                 check(tapered && distance > 0 && k == 0, "directional sweep");
                 return staticMapPolygonHasOccupied(NavigationGeometry.forwardHull(pose,distance,0))
                         ? 0 : Double.POSITIVE_INFINITY;
             }
         };
+        // 模拟保守的旧矩形地图接口，保留原来的前进例外回归。新版真实凹口单独测试。
         map.obstacles.add(new double[]{-4.68,1.05});
         Nav nav = new Nav();
         int[] moves = {0};
@@ -280,6 +398,7 @@ public class NavigationAutoCheck {
 
     static void behaviorTrees() throws Exception {
         java.nio.file.Path directory = java.nio.file.Files.createTempDirectory("navigation-behavior-trees");
+        java.nio.file.Path precise = directory.resolve("navigate_to_pose_precise.xml");
         java.nio.file.Path single = directory.resolve("navigate_to_pose_no_spin.xml");
         java.nio.file.Path multi = directory.resolve("navigate_through_poses_no_spin.xml");
         try {
@@ -289,6 +408,10 @@ public class NavigationAutoCheck {
             write.invoke(new org.jeecg.modules.ros2.controller.MapController(), directory);
             javax.xml.parsers.DocumentBuilder parser = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder();
             org.w3c.dom.Document one = parser.parse(single.toFile());
+            org.w3c.dom.Document tight = parser.parse(precise.toFile());
+            check("approach_goal_checker".equals(((org.w3c.dom.Element)tight.getElementsByTagName("FollowPath").item(0)).getAttribute("goal_checker_id"))
+                    && "general_goal_checker".equals(((org.w3c.dom.Element)one.getElementsByTagName("FollowPath").item(0)).getAttribute("goal_checker_id")),
+                    "precision must not change the ordinary goal checker");
             org.w3c.dom.Document many = parser.parse(multi.toFile());
             check(one.getElementsByTagName("DistanceController").getLength() == 0
                     && one.getElementsByTagName("RateController").getLength() == 0
@@ -298,6 +421,7 @@ public class NavigationAutoCheck {
                     && many.getElementsByTagName("DistanceController").getLength() == 1,
                     "recovery and existing multi-waypoint scheduling");
         } finally {
+            java.nio.file.Files.deleteIfExists(precise);
             java.nio.file.Files.deleteIfExists(single);
             java.nio.file.Files.deleteIfExists(multi);
             java.nio.file.Files.deleteIfExists(directory);
@@ -312,6 +436,12 @@ public class NavigationAutoCheck {
                 .turnCorrection(0,0,0)), "no turn at reversing cusp");
         check(Math.abs(new NavigationGeometry.TrackingPath(1,new double[]{0,0,-2,0})
                 .turnCorrection(0,0,0))<1e-8, "reverse is not a U-turn");
+        double[] center={0,0,0};
+        check(ManeuverService.alignedCenter(center,new double[]{.07,.04,0},.05,3),"within tolerance");
+        check(!ManeuverService.alignedCenter(center,new double[]{.30,0,0},.05,3),"longitudinal error");
+        check(!ManeuverService.alignedCenter(center,new double[]{0,.06,0},.05,3),"lateral error");
+        check(!ManeuverService.alignedCenter(center,new double[]{0,0,Math.toRadians(11)},.05,3),"yaw error");
+        check(!ManeuverService.alignedCenter(center,new double[]{0,0,Math.toRadians(2)},.05,3),"lidar on target but chassis displaced");
         steeringProgress();
         behaviorTrees();
         for (double[] hit : new double[][]{{-4.84,.15},{-4.84,.71},{-3.45,1.1},{.48,.15}}) {
@@ -321,8 +451,20 @@ public class NavigationAutoCheck {
         }
         departure(false);
         departure(true);
+        partialTurn(false,false);
+        partialTurn(true,false);
+        partialTurn(false,true);
         navigation(false);
         navigation(true);
+        firstPlanLimit();
+        ManeuverService.PathWait pathWait=new ManeuverService.PathWait();
+        for (int i=0;i<16;i++) pathWait.velocity(i*250_000_000L);
+        check(!pathWait.missing(4_000_000_000L),"brief commands cannot trigger early cancellation");
+        pathWait.velocity(4_000_000_000L);
+        check(pathWait.missing(4_100_000_000L),"sustained commands without path");
+        check(!pathWait.missing(5_000_000_000L),"stale commands cannot trigger cancellation");
+        pathWait.velocity(5_000_000_000L);
+        check(!pathWait.missing(5_010_000_000L),"gap starts a new observation window");
         obstacleRecovery(true);
         obstacleRecovery(false);
         localization(true,false);

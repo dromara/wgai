@@ -44,7 +44,11 @@ public class NavigationRuntimeCheck {
         @Override public boolean cancelAllNavGoals(){cancelled++;return true;}
     }
     static class Map extends MapController {
+        @Override public double navigationTurnRadiusM(){return 1.61;}
         int scans; List<double[]> obstacles = new ArrayList<>();
+        @Override public boolean canDepartForward(double[] radar) {
+            return !staticMapPolygonHasOccupied(NavigationGeometry.forwardHull(radar,0,0));
+        }
         @Override public double getStaticMapResolution() { return .05; }
         @Override public double getGlobalFootprintPadding() { return .15; }
         @Override public List<double[]> staticMapOccupiedPoints(double[][] poly,int max) {
@@ -56,6 +60,7 @@ public class NavigationRuntimeCheck {
     }
     static class Hardware extends RobotHardwareService {
         int stopped;
+        @Override public double getObstacleStopDistance() { return 0.5; }
         @Override public void resetReverseTracker() {}
         @Override public void emergencyStop() { stopped++; }
     }
@@ -92,6 +97,8 @@ public class NavigationRuntimeCheck {
         int odomSubscriptions=0,amclSubscriptions=0;
         for(JsonObject message:subscriptions) if("subscribe".equals(message.get("op").getAsString())) {
             String topic=message.get("topic").getAsString();
+            if("/navigate_to_pose/_action/status".equals(topic))
+                check(message.get("throttle_rate").getAsInt()==0,"never drop terminal cancellation following CANCELING");
             if("/Odometry".equals(topic)||"/amcl_pose".equals(topic)){
                 check(message.get("throttle_rate").getAsInt()==0,"Startup and resubscription must not drop synchronization samples");
                 if("/Odometry".equals(topic))odomSubscriptions++;else amclSubscriptions++;
@@ -131,8 +138,11 @@ public class NavigationRuntimeCheck {
         check(pendingReference.getAmclSample().odomReference==null,"AMCL arriving before bracketing odometry must wait");
         pendingHistory.add(3_100_000_000L,new double[]{.1,0,0});
         check(Math.abs(pendingReference.getAmclSample().odomReference[0]-.05)<1e-9,"Late bracketing odometry fills the same AMCL reference");
-                double[][] body={{.55,-.85},{.55,1.2},{-5.2,1.2},{-5.2,-.85}};
-        double[][] pad={{.70,-1},{.70,1.35},{-5.35,1.35},{-5.35,-1}};
+        double front=ObstacleGuardService.FOOTPRINT_FRONT_M, back=ObstacleGuardService.FOOTPRINT_BACK_M;
+        double left=ObstacleGuardService.FOOTPRINT_LEFT_M, right=-ObstacleGuardService.FOOTPRINT_RIGHT_M;
+        check(Math.abs(front-back-5.5)<1e-9 && Math.abs(left-right-2.1)<1e-9,"Physical footprint must be 5.50 m by 2.10 m");
+        double[][] body={{front,right},{front,left},{back,left},{back,right}};
+        double[][] pad={{front+.15,right-.15},{front+.15,left+.15},{back-.15,left+.15},{back-.15,right-.15}};
         check(!NavigationGeometry.cellIntersects(body,-1,-.975,.05),"Margin-only cell must not hit body");
         check(NavigationGeometry.cellIntersects(pad,-1,-.975,.05),"Margin-only cell must hit padding");
         check(NavigationGeometry.cellIntersects(body,-1,-.87,.05),"Whole occupied cell overlaps edge even when centre outside");
@@ -150,6 +160,18 @@ public class NavigationRuntimeCheck {
         Bridge b=new Bridge(new double[]{0,0,0},new double[]{6.4,0,0});Map map=new Map();Hardware hw=new Hardware();Nav nav=new Nav();Push push=new Push();
         ManeuverService s=service(b,map,hw,nav,push);
         rejected(s,"跳变");check(map.scans==0&&nav.goals==0,"Unstable localization must not issue collision verdict or target");s.destroy();
+        for (Double heading : new Double[]{null, Math.PI/2, Math.PI}) {
+            b=new Bridge(new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0});
+            s=service(b,new Map(),new Hardware(),new Nav(),new Push());
+            try {
+                java.util.Map<String,Object> goal=s.startMission(8,.15,heading,0d,false,true);
+                double yaw=(Double)goal.get("theta");
+                check(Math.abs(yaw-(heading==null?0:heading))<1e-8 || Math.abs(yaw+Math.PI)<1e-8 && heading!=null && heading==Math.PI,"Chassis bearing");
+                check(Math.abs((Double)goal.get("x")-2.45*Math.cos(yaw)-.15*Math.sin(yaw)-8)<1e-8 &&
+                        Math.abs((Double)goal.get("y")-2.45*Math.sin(yaw)+.15*Math.cos(yaw)-.15)<1e-8,
+                        "Center goal round trip");
+            } finally { s.destroy(); }
+        }
         b=new Bridge(new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0});map=new Map();map.obstacles.add(new double[]{-1,-.84});nav=new Nav();
         s=service(b,map,new Hardware(),nav,new Push());rejected(s,"实车轮廓");check(nav.goals==0,"Body collision must block target");s.destroy();
         b=new Bridge(new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0});map=new Map();map.obstacles.add(new double[]{-1,-.975});nav=new Nav();hw=new Hardware();push=new Push();
@@ -158,8 +180,32 @@ public class NavigationRuntimeCheck {
         check(((Number)diagnostic.get("bodyCount")).intValue()==0&&((Number)diagnostic.get("paddingCount")).intValue()==1,"Body/padding must be separated");
         long deadline=System.currentTimeMillis()+1000;while(nav.goals==0&&System.currentTimeMillis()<deadline)Thread.sleep(10);check(nav.goals==1,"Stable margin-only start reaches Nav2");
         b.poses=new double[][]{{0,0,0},{0,0,0},{0,0,0},{0,0,0},{6.4,0,0}};b.index=4;
+        LocalizationTrace trace = new LocalizationTrace();
+        set(s, "localizationTrace", trace);
+        long traceTime = System.nanoTime();
+        long millis = System.currentTimeMillis();
+        trace.pose("amcl", traceTime - 11_000_000_000L, millis - 11000, 1, "map", 0, 0, 0, true);
+        trace.pose("fast-lio", traceTime - 20_000_000L, millis - 20, 1796891044813910000L, "camera_init", 0, 0, 0, null);
+        trace.plc(traceTime - 30_000_000L, traceTime - 25_000_000L, millis - 25, -23, -0.3, -1.2, "STOP", "status-poll", true, true, 3, 40);
         Method monitor=ManeuverService.class.getDeclaredMethod("monitorLocalization");monitor.setAccessible(true);monitor.invoke(s);
         check(hw.stopped==1&&b.cancelled==1,"Running jump must stop hardware and cancel Nav2");
+        java.util.Map<?,?> stopTrace = trace.snapshot(false);
+        java.util.Map<?,?> stop = (java.util.Map<?,?>) stopTrace.get("stop");
+        check(stop != null && ((Number) stop.get("correctionM")).doubleValue() > 6, "Stop trace includes actual localization mismatch");
+        trace.pose("amcl", traceTime + 100_000_000L, millis + 100, 2, "map", 6.4, 0, 0, false);
+        trace.pose("amcl", traceTime + 7_000_000_000L, millis + 7000, 3, "map", 6.4, 0, 0, true);
+        List<?> samples = (List<?>) trace.snapshot(false).get("samples");
+        check(samples.size() == 3, "Capture bounded windows before and after stop");
+        java.util.Map<?,?> plcTrace = (java.util.Map<?,?>) samples.get(0);
+        java.util.Map<?,?> odomTrace = (java.util.Map<?,?>) samples.get(1);
+        check("plc".equals(plcTrace.get("source")) && ((Number) plcTrace.get("steeringVw1208Deg")).doubleValue() == -1.2
+                && Boolean.TRUE.equals(plcTrace.get("walking"))
+                && ((Number) plcTrace.get("feedbackSpeed")).intValue()==3
+                && ((Number) plcTrace.get("feedbackMotorRpm")).intValue()==40
+                && ((Number) plcTrace.get("rearLeftEncoderRaw")).longValue() == -23, "PLC feedback shares a sorted host timeline");
+        check("1796891044813910000".equals(odomTrace.get("rosStampNs")), "Keep ROS nanoseconds lossless");
+        check(Boolean.FALSE.equals(((java.util.Map<?,?>) samples.get(2)).get("accepted")), "Record rejected AMCL separately");
+        check(trace.snapshot(true).get("stop") == null, "Current trace can be read separately from last stop");
         JSONObject terminal=push.events.get(push.events.size()-1);check("failed".equals(terminal.getString("phase"))&&terminal.getBooleanValue("clearDiagnostic"),"Jump sends explicit failure and clears obsolete collision snapshot");s.destroy();
         b=new Bridge(new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0},new double[]{0,0,0});
         hw=new Hardware();nav=new Nav();push=new Push();s=service(b,new Map(),hw,nav,push);s.startMission(8,0,0d,0d,false);
@@ -172,6 +218,25 @@ public class NavigationRuntimeCheck {
         b=new Bridge(new double[]{0,0,0});nav=new Nav();final ManeuverService cancel=service(b,new Map(),new Hardware(),nav,new Push());set(cancel,"localizationCheckTimeoutMs",2000L);
         AtomicReference<Throwable> error=new AtomicReference<>();Thread request=new Thread(()->{try{cancel.startMission(8,0,0d,0d,false);}catch(Throwable e){error.set(e);}});request.start();Thread.sleep(70);cancel.abort("test cancel");request.join(1000);
         check(!request.isAlive()&&error.get()!=null&&nav.goals==0,"Cancellation interrupts preflight without sending target");cancel.destroy();
+        class SilentAmcl extends Bridge {
+            int rebinds,requests;
+            SilentAmcl(){super(new double[]{0,0,0});}
+            @Override public synchronized AmclSample getAmclSample(){
+                return new AmclSample(1,1L,poses[0],new double[]{0,0,0});
+            }
+            @Override void refreshAmclSubscription(){rebinds++;}
+            @Override public JsonObject callService(String name,String type,JsonObject args,long timeout){
+                if ("/request_nomotion_update".equals(name)) requests++;
+                return new JsonObject();
+            }
+        }
+        SilentAmcl silent=new SilentAmcl();
+        nav=new Nav();s=service(silent,new Map(),new Hardware(),nav,new Push());
+        set(s,"localizationCheckTimeoutMs",4000L);
+        rejected(s,"未收到新的 AMCL 位姿");
+        check(silent.rebinds==1 && silent.requests>=3 && nav.goals==0,
+                "acknowledged updates with stale AMCL must rebind once and never authorize motion");
+        s.destroy();
         PhaseBridge phase=new PhaseBridge();hw=new Hardware();nav=new Nav();push=new Push();
         s=service(phase,new Map(),hw,nav,push);set(s,"localizationCheckTimeoutMs",1200L);s.startMission(8,0,0d,0d,false);
         for(int i=0;i<4;i++) monitor.invoke(s);
