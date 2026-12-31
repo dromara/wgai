@@ -39,6 +39,12 @@
 
 ## 🤝 商务合作
 
+<p align="center">
+  <a href="https://wgaigpt.shop"><img src="wg/wgaigpt-shop.png" alt="WGAI x 代充铺子 · WGAI 自营 AI 代充服务" width="840"></a><br>
+  这是 <strong>WGAI 自己开的铺子</strong>，为大家提供 AI 会员代充服务。<br>
+  <strong>ChatGPT Plus 代充 130 元以内</strong> · <a href="https://wgaigpt.shop">进店查看价格和下单说明 →</a>
+</p>
+
 <table>
   <thead>
     <tr>

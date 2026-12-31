@@ -30,6 +30,12 @@
 
 ## 🤝 Business Cooperation
 
+<p align="center">
+  <a href="https://wgaigpt.shop"><img src="wg/wgaigpt-shop.png" alt="WGAI x 代充铺子 · AI Subscription Top-Ups" width="840"></a><br>
+  <strong>WGAI runs this shop</strong> to help you pay for AI subscriptions.<br>
+  <strong>ChatGPT Plus top-ups for CNY 130 or less</strong> · <a href="https://wgaigpt.shop">View prices and ordering instructions →</a>
+</p>
+
 <table>
   <thead>
     <tr>
